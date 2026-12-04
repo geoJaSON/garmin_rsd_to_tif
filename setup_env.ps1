@@ -1,30 +1,24 @@
-# setup_env.ps1
-# This script sets up a Python virtual environment and installs dependencies.
+# Set up the Windows Python environment for the desktop app and CLI.
 
 $ErrorActionPreference = "Stop"
 
 Write-Host "--- Garmin Mosaic Setup Script ---" -ForegroundColor Cyan
 
-try {
-    $pythonVersion = python --version 2>&1
-    Write-Host "[OK] Python found: $pythonVersion" -ForegroundColor Green
-}
-catch {
-    Write-Host "[ERROR] Python is not installed or not in your PATH." -ForegroundColor Red
-    exit 1
-}
+$venvDir = Join-Path $PSScriptRoot ".venv"
+$venvPython = Join-Path $venvDir "Scripts\python.exe"
+$requirements = Join-Path $PSScriptRoot "requirements.txt"
 
-Write-Host "Creating virtual environment in .venv..." -ForegroundColor Yellow
-python -m venv .venv
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Failed to create virtual environment." -ForegroundColor Red
-    exit 1
-}
-
-$venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $venvPython)) {
-    Write-Host "[ERROR] Virtual environment Python not found at $venvPython" -ForegroundColor Red
-    exit 1
+if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+    if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+        Write-Host "[ERROR] Install Python and add it to PATH, then rerun setup." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "Creating virtual environment in $venvDir..." -ForegroundColor Yellow
+    python -m venv $venvDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+        Write-Host "[ERROR] Failed to create virtual environment." -ForegroundColor Red
+        exit 1
+    }
 }
 
 Write-Host "Installing dependencies from requirements.txt..." -ForegroundColor Yellow
@@ -34,14 +28,24 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-& $venvPython -m pip install -r requirements.txt
+& $venvPython -m pip install -r $requirements
 if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Dependency installation failed." -ForegroundColor Red
     exit 1
 }
 
-Write-Host "----------------------------------------------------" -ForegroundColor Green
-Write-Host "[OK] Setup complete!" -ForegroundColor Green
-Write-Host "Virtual environment: .\.venv" -ForegroundColor White
-Write-Host "Mosaic script: .\garmin_mosaic.py" -ForegroundColor White
-Write-Host "----------------------------------------------------" -ForegroundColor Green
+try {
+    & $venvPython -c "import tkinter as tk; root = tk.Tk(); root.withdraw(); root.destroy()" 2>$null
+    $guiReady = $LASTEXITCODE -eq 0
+} catch {
+    $guiReady = $false
+}
+
+Write-Host "[OK] Environment ready. Run from $PSScriptRoot" -ForegroundColor Green
+if ($guiReady) {
+    Write-Host "Desktop app: .\.venv\Scripts\python.exe .\garmin_mosaic_gui.py"
+} else {
+    Write-Warning "The desktop app needs a working Tk window. Run setup in a desktop session with Python's Tcl/Tk and IDLE feature installed."
+}
+Write-Host "CLI: .\.venv\Scripts\python.exe .\garmin_mosaic.py survey.RSD"
+exit 0

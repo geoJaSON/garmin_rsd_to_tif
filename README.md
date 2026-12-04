@@ -78,15 +78,40 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Or use the provided setup script (Windows PowerShell):
+On Windows, run the setup script and launch the desktop app from the project folder:
 
 ```powershell
 .\setup_env.ps1
+.\.venv\Scripts\python.exe .\garmin_mosaic_gui.py
 ```
 
 ## Usage
 
-Any of:
+### Desktop app
+
+```bash
+python garmin_mosaic_gui.py
+```
+
+Use **Add files** or **Add folder** to queue recordings. Select a row to preview its destination and planned products. Set the pixel size in cm/pixel, choose the products, and select **Run batch**. Each recording produces its own mosaic. Existing products are flagged before a run. The default destination is beside the recording.
+
+**Advanced settings** includes channel selection, filters, and named boat profiles for transducer offsets. **Auto** estimates an offset from the survey. Enter `0` for a known zero offset.
+
+The queue processes one recording at a time. **Stop after file** leaves the remaining recordings queued. Select a finished row to view its mosaic or open its folder. Use **Requeue** to run a recording again. A successful rerun replaces the products it generated. Previously generated optional products stay on disk when disabled.
+
+Select a recording and choose **Open map** to explore its intensity mosaic. To view a side or texture raster, select its TIFF in the output file list first. You can also use **Open map** with an empty queue to browse saved GeoTIFFs. Drag to pan, scroll to zoom at the pointer, and choose **Fit** to return to the whole recording. The scale bar shows ground distance and the pointer readout shows latitude and longitude.
+
+The sonar map works offline. Turn on **Street map** to request tiles for the visible area from OpenStreetMap. To open a saved mosaic directly:
+
+```bash
+python garmin_mosaic_gui.py "path/to/processed/intensity.tif"
+```
+
+The companion track and survey-report tools look for outputs beside each recording. Use that destination when sharing results with those tools.
+
+The app uses Python’s Tk interface. On Linux, install your distribution’s Tkinter package if your Python installation omits it.
+
+### Command line
 
 ```bash
 # 1. set RSD_FILE at the top of garmin_mosaic.py, then

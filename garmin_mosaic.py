@@ -42,17 +42,24 @@ Usage
     python garmin_mosaic.py a.RSD b.RSD dir  # files and/or folders of .RSD files
 """
 
+from dataclasses import asdict
 import datetime
 import json
 import math
 import mmap
 import os
+from pathlib import Path
 import struct
 import sys
 import time
 import traceback
 import warnings
 import zlib
+
+from mosaic_job import (
+    ALL_METADATA, CHANNEL_METADATA, SIDE_METADATA, SIDE_RASTERS, UNIT_METADATA,
+    MosaicSettings, expand_inputs, plan_outputs,
+)
 
 import numpy as np
 import rasterio
@@ -86,17 +93,17 @@ except ImportError:  # progress bars are optional
 RSD_FILE = os.environ.get("GARMIN_RSD_FILE", r"C:\Users\jason\Downloads\11MAY26-1637-01.RSD")
 
 # --- Output ------------------------------------------------------------------
-OUTPUT_RESOLUTION = 0.05          # metres per pixel
-WRITE_SIDE_RASTERS = True         # also write port_intensity.tif / star_intensity.tif
-WRITE_TEXTURE = True              # write texture.tif
-WRITE_METADATA_CSV = True         # write meta/All-Garmin-Sonar-MetaData.csv etc.
-BUILD_OVERVIEWS = True            # internal pyramids (fast display in QGIS/ArcGIS)
+OUTPUT_RESOLUTION = MosaicSettings.resolution_m  # metres per pixel
+WRITE_SIDE_RASTERS = MosaicSettings.write_side_rasters  # also write port_intensity.tif / star_intensity.tif
+WRITE_TEXTURE = MosaicSettings.write_texture  # write texture.tif
+WRITE_METADATA_CSV = MosaicSettings.write_metadata_csv  # write meta/All-Garmin-Sonar-MetaData.csv etc.
+BUILD_OVERVIEWS = MosaicSettings.build_overviews  # internal pyramids (fast display in QGIS/ArcGIS)
 
 # --- Channel selection -------------------------------------------------------
 # Sides are identified from the beam id / beam angle stored in each record.
 # Set a channel id here only to force a specific channel.
-PORT_CHANNEL_OVERRIDE_ID = None
-STAR_CHANNEL_OVERRIDE_ID = None
+PORT_CHANNEL_OVERRIDE_ID = MosaicSettings.port_channel_id
+STAR_CHANNEL_OVERRIDE_ID = MosaicSettings.starboard_channel_id
 
 # --- Range / geometry --------------------------------------------------------
 # The slant range of every ping is read from the file (first/last sample depth).
@@ -105,13 +112,13 @@ PORT_MAX_RANGE_OVERRIDE_M = None        # force a slant range (metres); None = f
 STARBOARD_MAX_RANGE_OVERRIDE_M = None
 PORT_RANGE_SCALE = 1.0                  # multiply decoded ranges (sound-speed tweak)
 STARBOARD_RANGE_SCALE = 1.0
-SWATH_LIMIT_M = None                    # keep only ground ranges below this; None = all
+SWATH_LIMIT_M = MosaicSettings.swath_limit_m  # keep only ground ranges below this; None = all
 
 # Altitude of the transducer above the seabed, used for slant-range correction.
 #   "auto"     : recorded bottom depth, checked against the sidescan first return
 #   "recorded" : recorded bottom depth exactly as stored
 #   "sidescan" : track the first seabed return in the sidescan data itself
-ALTITUDE_SOURCE = "auto"
+ALTITUDE_SOURCE = MosaicSettings.altitude_source
 ALTITUDE_OFFSET_M = None          # metres added to the recorded depth; None = auto
 NADIR_MARGIN_M = 0.05             # slant-range guard after the first bottom return
 NADIR_FILL = True                 # extend the first valid sample inward to the track line
@@ -129,8 +136,8 @@ STARBOARD_HEADING_OFFSET_DEG = 0.0
 # None = measure it from the data by registering lines run in opposite directions
 # (0 is used when the survey has no such overlap). The measured values are printed
 # and saved in mosaic_report.json; type them in here to fix them for your boat.
-TRANSDUCER_OFFSET_FORWARD_M = None
-TRANSDUCER_OFFSET_STARBOARD_M = None
+TRANSDUCER_OFFSET_FORWARD_M = MosaicSettings.offset_forward_m
+TRANSDUCER_OFFSET_STARBOARD_M = MosaicSettings.offset_starboard_m
 
 # --- Radiometry --------------------------------------------------------------
 # Garmin stores log-encoded amplitudes. 4096*ln(10)/20 counts per dB reproduces
@@ -141,10 +148,10 @@ RESIDUAL_SPREADING_DB = 10.0
 # Absorption (dB/m, one way). None = Francois-Garrison from the recorded
 # frequency and water temperature and SALINITY_PPT below.
 ABSORPTION_COEFF = None
-SALINITY_PPT = 15.0               # 0 fresh, ~15 brackish/estuary, 35 open sea
+SALINITY_PPT = MosaicSettings.salinity_ppt  # 0 fresh, ~15 brackish/estuary, 35 open sea
 APPLY_ANGULAR_NORMALIZATION = True   # empirical beam-pattern / angular response removal
 FIT_RANGE_RESIDUAL = True            # also fit a smooth residual range curve
-APPLY_DESTRIPE = True                # remove ping-to-ping level stripes
+APPLY_DESTRIPE = MosaicSettings.apply_destripe  # remove ping-to-ping level stripes
 DESTRIPE_WINDOW = 61                 # pings; anomalies shorter than half of this are stripes
 DESTRIPE_MIN_EXTENT_M = 5.0          # only anomalies wider than this across track are stripes
 FILL_DROPOUTS = True                 # rebuild pings/ranges that lost signal from their neighbours
@@ -158,7 +165,7 @@ TRANSIENT_DB = 3.5                   # darker than the surrounding pings by at l
 TRANSIENT_MIN_LENGTH_M = 1.5         # ... over at least this much ground range
 MULTILOOK_FACTOR = 1.0               # along-track speckle averaging (x beam footprint); 0 = off
 ALONG_TRACK_BEAMWIDTH_DEG = None     # None = from file (fallback 1.5 deg)
-APPLY_SPECKLE_FILTER = True          # adaptive (Lee) speckle filter on each side
+APPLY_SPECKLE_FILTER = MosaicSettings.apply_speckle_filter  # adaptive (Lee) speckle filter on each side
 SPECKLE_WINDOW_M = 0.35              # across-track size of the speckle filter window
 SPECKLE_WINDOW_PINGS = 3             # along-track size of the speckle filter window
 NADIR_SMOOTH_M = 0.8                 # along-track smoothing of the strip under the boat (m)
@@ -580,7 +587,7 @@ def summarize_channels(rec, header):
     return out
 
 
-def select_side_channels(channels):
+def select_side_channels(channels, port_override=PORT_CHANNEL_OVERRIDE_ID, star_override=STAR_CHANNEL_OVERRIDE_ID):
     """Pick the port and starboard sidescan channels from the decoded beam data."""
     def side_of(c):
         ang = c.get("side_angle_deg")
@@ -591,14 +598,15 @@ def select_side_channels(channels):
         return None
 
     picked = {}
-    for side, override in (("port", PORT_CHANNEL_OVERRIDE_ID), ("star", STAR_CHANNEL_OVERRIDE_ID)):
+    for side, override in (("port", port_override), ("star", star_override)):
         if override is not None:
             if int(override) not in channels:
                 raise ValueError(f"{side} channel override {override} not present "
                                  f"(channels: {sorted(channels)})")
             picked[side] = int(override)
             continue
-        cands = [c for c in channels.values() if side_of(c) == side]
+        other_override = star_override if side == "port" else port_override
+        cands = [c for c in channels.values() if side_of(c) == side and c["channel_id"] != other_override]
         if cands:
             # several sidescan frequencies may be recorded; use the one with most pings
             cands.sort(key=lambda c: (-c["pings"], c["channel_id"]))
@@ -1341,7 +1349,7 @@ def prepare_side(mm, rec, depths, track, chan_id, side_name, range_override, ran
 
 
 def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, res,
-                 alpha, report):
+                 alpha, report, settings):
     """Radiometric + geometric processing of one side.
 
     Returns the ground-range waterfall (weighted intensity and weight per ping and
@@ -1350,7 +1358,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     t_start = time.time()
     nav = side["nav"]
     alt_all, depth_fraction = clean_altitude(side["depth"], np.nanmedian(side["max_range"]))
-    source = ALTITUDE_SOURCE.lower()
+    source = settings.altitude_source
     use_sidescan_alt = source == "sidescan" or (source == "auto" and depth_fraction < 0.5)
     alt_ok = np.isfinite(alt_all) | use_sidescan_alt
 
@@ -1413,7 +1421,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     seg_len = width // n_seg
     seg_len_m = seg_len * float(np.median(dr))
     stripe = np.zeros((n, n_seg), dtype=np.float32)
-    if APPLY_DESTRIPE and n > 2 * DESTRIPE_WINDOW:
+    if settings.apply_destripe and n > 2 * DESTRIPE_WINDOW:
         seg_mean = np.full((n, n_seg), np.nan, dtype=np.float32)
         for a in _progress(range(0, n, 4000), f"  {side_name} stripe analysis"):
             sl = slice(a, min(n, a + 4000))
@@ -1442,8 +1450,8 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     # ---- ground-range geometry ---------------------------------------------------
     dy = GROUND_BIN_FRACTION * res
     max_ground = float(np.sqrt(np.maximum(np.max(max_range) ** 2 - np.min(alt) ** 2, 1.0)))
-    if SWATH_LIMIT_M is not None:
-        max_ground = min(max_ground, float(SWATH_LIMIT_M))
+    if settings.swath_limit_m is not None:
+        max_ground = min(max_ground, float(settings.swath_limit_m))
     nb = int(math.ceil(max_ground / dy))
     y_lo = (np.arange(nb) * dy)[None, :]
     y_hi = y_lo + dy
@@ -1501,7 +1509,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         z = rad.normalize(wf[sl], r0, dr, alt, ns, sl)
         st = stripe[sl]
         s_full = st[:, seg_k0] * (1.0 - seg_w) + st[:, seg_k0 + 1] * seg_w     # (pings, samples)
-        if APPLY_DESTRIPE:
+        if settings.apply_destripe:
             z -= s_full
         np.clip(z, lo_db, hi_db, out=z)
         valid = np.isfinite(z)
@@ -1537,7 +1545,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         g = np.where(has, isum / np.maximum(vsum, 1e-6), 0.0)
         mid_idx = np.clip(mid.astype(np.int64), 0, width - 1)
         s_bin = np.take_along_axis(s_full, mid_idx, axis=1)               # stripe level per ground bin
-        trust = 1.0 / (1.0 + (s_bin / drop_db) ** 4) if APPLY_DESTRIPE else np.ones_like(g)
+        trust = 1.0 / (1.0 + (s_bin / drop_db) ** 4) if settings.apply_destripe else np.ones_like(g)
         # share of every bin that is rebuilt from the pings around it
         rebuild = 1.0 - trust if FILL_DROPOUTS else np.zeros_like(g)
         del s_full, vsum, isum
@@ -1590,7 +1598,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
             blend = np.where(bg_ok, rebuild, 0.0)
             g = (1.0 - blend) * g + blend * np.where(bg_ok, gw / np.maximum(ww, 1e-6), 0.0)
             del gw, ww
-        if APPLY_SPECKLE_FILTER:
+        if settings.apply_speckle_filter:
             g = lee_filter(g, has, SPECKLE_WINDOW_PINGS, lee_bins)
 
         # ---- mosaic weight: geometry x signal quality x turn compression ------------------
@@ -2027,8 +2035,6 @@ def _open_geotiff(path, grid):
 
 
 def _add_overviews(path, grid):
-    if not BUILD_OVERVIEWS:
-        return
     levels = []
     f = 2
     while max(grid.width, grid.height) / f >= 256 and f <= 256:
@@ -2042,7 +2048,7 @@ def _add_overviews(path, grid):
             dst.update_tags(ns="rio_overview", resampling="average")
 
 
-def write_intensity(path, grid, accs, lo, hi, description):
+def write_intensity(path, grid, accs, lo, hi, description, build_overviews=BUILD_OVERVIEWS):
     blocks = occupied_blocks(grid, accs)
     with _open_geotiff(path, grid) as dst:
         for r, c, h, w in _progress(blocks, f"  Writing {os.path.basename(path)}"):
@@ -2053,7 +2059,8 @@ def write_intensity(path, grid, accs, lo, hi, description):
         dst.update_tags(
             SOURCE=description, STRETCH_LO_DB=f"{lo:.2f}", STRETCH_HI_DB=f"{hi:.2f}",
             UNITS="relative backscatter, linear in dB (1..255), 0 = nodata")
-    _add_overviews(path, grid)
+    if build_overviews:
+        _add_overviews(path, grid)
     print(f"  Wrote {path}")
 
 
@@ -2082,7 +2089,7 @@ def texture_block(accs, r, c, h, w, radius):
     return std[halo:-halo, halo:-halo]
 
 
-def write_texture(path, grid, accs):
+def write_texture(path, grid, accs, build_overviews=BUILD_OVERVIEWS):
     radius = max(1, int(round(0.5 * TEXTURE_WINDOW_M / grid.res)))
     blocks = occupied_blocks(grid, accs)
     stored = {}
@@ -2112,13 +2119,14 @@ def write_texture(path, grid, accs):
             WINDOW_M=f"{(2 * radius + 1) * grid.res:.2f}",
             STRETCH_LO_DB=f"{lo:.2f}", STRETCH_HI_DB=f"{hi:.2f}",
             UNITS="std-dev of dB (1..255), 0 = nodata; high = rough / patchy, low = smooth")
-    _add_overviews(path, grid)
+    if build_overviews:
+        _add_overviews(path, grid)
     print(f"  Wrote {path}")
     return lo, hi
 
 
 def write_metadata_csv(meta_dir, rec, depths, header, track, transformer, epsg, channels,
-                       port_id, star_id):
+                       port_id, star_id, written_files=None):
     """Per-ping metadata in the layout the companion scripts expect."""
     import pandas as pd
 
@@ -2166,11 +2174,17 @@ def write_metadata_csv(meta_dir, rec, depths, header, track, transformer, epsg, 
         df.insert(5, "date", stamp.strftime("%Y-%m-%d"))
         df.insert(6, "time", stamp.strftime("%H:%M:%S.%f"))
     os.makedirs(meta_dir, exist_ok=True)
-    all_path = os.path.join(meta_dir, "All-Garmin-Sonar-MetaData.csv")
-    df.to_csv(all_path, index=False)
-    for cid, name in ((port_id, "B002_ss_port_meta.csv"), (star_id, "B003_ss_star_meta.csv")):
+
+    def write(frame, filename):
+        path = os.path.join(meta_dir, filename)
+        frame.to_csv(path, index=False)
+        if written_files is not None:
+            written_files.append(path)
+
+    write(df, ALL_METADATA)
+    for cid, side in ((port_id, "Port"), (star_id, "Starboard")):
         if cid is not None:
-            df[df["channel_id"] == cid].to_csv(os.path.join(meta_dir, name), index=False)
+            write(df[df["channel_id"] == cid], SIDE_METADATA[side])
     dat = {
         "magic_number": RSD_HEADER_MAGIC,
         "format_version": header.get("format_version"),
@@ -2181,44 +2195,51 @@ def write_metadata_csv(meta_dir, rec, depths, header, track, transformer, epsg, 
         "date_time_of_recording": header.get("recording_gdate"),
         "recorded_utc": start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else None,
     }
-    pd.DataFrame([dat]).to_csv(os.path.join(meta_dir, "DAT_meta.csv"), index=False)
-    pd.DataFrame(list(channels.values())).to_csv(os.path.join(meta_dir, "channels.csv"), index=False)
-    print(f"  Wrote {all_path} ({len(df)} records)")
+    write(pd.DataFrame([dat]), UNIT_METADATA)
+    write(pd.DataFrame(list(channels.values())), CHANNEL_METADATA)
+    print(f"  Wrote {os.path.join(meta_dir, ALL_METADATA)} ({len(df)} records)")
 
 
 # =============================================================================
 # DRIVER
 # =============================================================================
 
-def process_single_rsd(file_path):
-    """Process one RSD file; returns the dict that is also saved as mosaic_report.json."""
-    global RSD_FILE, RSD_BASENAME, RSD_PARENT_DIR, OUTPUT_BASE_DIR, META_DIR, OUTPUT_DIR, ALL_META_FILE
+def configured_settings():
+    """Use any local CLI overrides from the configuration block."""
+    return MosaicSettings(
+        resolution_m=OUTPUT_RESOLUTION, write_side_rasters=WRITE_SIDE_RASTERS,
+        write_texture=WRITE_TEXTURE, write_metadata_csv=WRITE_METADATA_CSV,
+        build_overviews=BUILD_OVERVIEWS, altitude_source=ALTITUDE_SOURCE.lower(),
+        swath_limit_m=SWATH_LIMIT_M, salinity_ppt=SALINITY_PPT,
+        offset_forward_m=TRANSDUCER_OFFSET_FORWARD_M, offset_starboard_m=TRANSDUCER_OFFSET_STARBOARD_M,
+        port_channel_id=PORT_CHANNEL_OVERRIDE_ID, starboard_channel_id=STAR_CHANNEL_OVERRIDE_ID,
+        apply_destripe=APPLY_DESTRIPE, apply_speckle_filter=APPLY_SPECKLE_FILTER,
+    )
 
+
+def process_single_rsd(file_path, settings=None, output_root=None, on_stage=None):
+    """Process one RSD and return the report. A stage callback receives human-readable text."""
     t_all = time.time()
-    RSD_FILE = file_path
-    RSD_BASENAME = os.path.splitext(os.path.basename(RSD_FILE))[0]
-    RSD_PARENT_DIR = os.path.dirname(os.path.abspath(RSD_FILE))
-    OUTPUT_BASE_DIR = os.path.join(RSD_PARENT_DIR, f"garmin_output_{RSD_BASENAME}")
-    META_DIR = os.path.join(OUTPUT_BASE_DIR, "meta")
-    OUTPUT_DIR = os.path.join(OUTPUT_BASE_DIR, "processed")
-    ALL_META_FILE = os.path.join(META_DIR, "All-Garmin-Sonar-MetaData.csv")
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
+    source = Path(file_path).expanduser()
+    settings = configured_settings() if settings is None else settings
+    plan = plan_outputs(source, output_root)
     print("=" * 60)
-    print(f"Processing RSD: {RSD_BASENAME}")
+    print(f"Processing RSD: {source.stem}")
     print("=" * 60)
-    report = {"file": os.path.basename(RSD_FILE), "resolution_m": OUTPUT_RESOLUTION}
-
-    with open(RSD_FILE, "rb") as fh:
-        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-        try:
-            return _process(mm, report, t_all)
-        finally:
-            mm.close()
+    report = {"file": source.name, "resolution_m": settings.resolution_m,
+              "settings": asdict(settings), "metadata_files": []}
+    with source.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        plan.processed_dir.mkdir(parents=True, exist_ok=True)
+        return _process(mm, report, t_all, settings, plan, on_stage)
 
 
-def _process(mm, report, t_all):
+def _process(mm, report, t_all, settings, plan, on_stage):
+    def stage(label):
+        if on_stage is not None:
+            on_stage(label)
+
     # ---- decode the file ------------------------------------------------------
+    stage("Reading RSD records")
     header = read_rsd_header(mm)
     rec = scan_rsd_records(mm)
     depths = decode_depths(rec)
@@ -2240,13 +2261,14 @@ def _process(mm, report, t_all):
         freq = f"{f0 / 1000:.0f}-{f1 / 1000:.0f} kHz" if f0 and f1 else "freq n/a"
         print(f"    channel {cid}: {c['beam_name']:<19s} {c['pings']:>7d} pings, {freq}, "
               f"{c['median_samples']} samples")
-    port_id, star_id = select_side_channels(channels)
+    port_id, star_id = select_side_channels(channels, settings.port_channel_id, settings.starboard_channel_id)
     if port_id is None and star_id is None:
         raise ValueError("no sidescan channels identified in this file; if one of the channels listed "
                          "above is sidescan, set PORT_CHANNEL_OVERRIDE_ID / STAR_CHANNEL_OVERRIDE_ID")
     print(f"  Sidescan channels: port={port_id}, starboard={star_id}")
 
     # ---- navigation -------------------------------------------------------------
+    stage("Preparing navigation")
     ping = (rec["state"] == 2) & rec["has_pos"] & ~((rec["lat_i"] == 0) & (rec["lon_i"] == 0))
     lat = rec["lat_i"][ping] * MAP_UNIT_TO_DEG
     lon = rec["lon_i"][ping] * MAP_UNIT_TO_DEG
@@ -2296,9 +2318,9 @@ def _process(mm, report, t_all):
         alpha = float(ABSORPTION_COEFF)
         print(f"  Absorption: {alpha:.4f} dB/m (configured)")
     elif freq_khz:
-        alpha = absorption_db_per_m(freq_khz, water_temp, SALINITY_PPT)
+        alpha = absorption_db_per_m(freq_khz, water_temp, settings.salinity_ppt)
         print(f"  Absorption: {alpha:.4f} dB/m ({freq_khz:.0f} kHz, {water_temp:.1f} C, "
-              f"{SALINITY_PPT:g} ppt)")
+              f"{settings.salinity_ppt:g} ppt)")
     else:
         alpha = 0.06
         print(f"  Absorption: {alpha:.4f} dB/m (frequency not in file; default)")
@@ -2312,26 +2334,30 @@ def _process(mm, report, t_all):
         "depth_fields_zigzag": bool(depths["zigzag"]),
     })
 
-    if WRITE_METADATA_CSV:
+    if settings.write_metadata_csv:
+        stage("Writing metadata")
         try:
-            write_metadata_csv(META_DIR, rec, depths, header, track, transformer, epsg,
-                               channels, port_id, star_id)
+            write_metadata_csv(plan.meta_dir, rec, depths, header, track, transformer, epsg,
+                               channels, port_id, star_id, report["metadata_files"])
         except Exception as exc:                      # metadata is a by-product; keep going
+            report["metadata_warning"] = str(exc)
             print(f"  WARNING: could not write metadata CSV ({exc})")
 
     # ---- process each side ------------------------------------------------------------------
     products = {}
     for name, (side, sign, hoff, cinfo) in sides.items():
         print(f"\n--- Processing {name} Side ---")
-        products[name] = compute_side(mm, rec, side, name, sign, hoff, cinfo, OUTPUT_RESOLUTION,
-                                      alpha, report)
+        stage(f"Processing {name.lower()} side")
+        products[name] = compute_side(mm, rec, side, name, sign, hoff, cinfo, settings.resolution_m,
+                                      alpha, report, settings)
     del rec
     if all(prod is None for prod in products.values()):
         raise ValueError("no usable pings (check MIN_SPEED_MS and the file's navigation)")
 
     # ---- where was the transducer? ------------------------------------------------------------
     print("\n--- Mosaicking ---")
-    forward, starboard = TRANSDUCER_OFFSET_FORWARD_M, TRANSDUCER_OFFSET_STARBOARD_M
+    stage("Mosaicking")
+    forward, starboard = settings.offset_forward_m, settings.offset_starboard_m
     offset_info = {"source": "configured"}
     if forward is None or starboard is None:
         t_off = time.time()
@@ -2368,8 +2394,8 @@ def _process(mm, report, t_all):
     offset_info.update({"forward_m": round(forward, 3), "starboard_m": round(starboard, 3)})
     report["transducer_offset"] = offset_info
 
-    grid = make_grid(products, forward, starboard, OUTPUT_RESOLUTION, crs)
-    print(f"  Grid: {grid.width} x {grid.height} pixels at {OUTPUT_RESOLUTION * 100:.1f} cm")
+    grid = make_grid(products, forward, starboard, settings.resolution_m, crs)
+    print(f"  Grid: {grid.width} x {grid.height} pixels at {settings.resolution_m * 100:.1f} cm")
     report.update({"grid_width": grid.width, "grid_height": grid.height})
     accs = {}
     for name in list(products):
@@ -2382,6 +2408,7 @@ def _process(mm, report, t_all):
         raise ValueError("no sidescan data could be gridded")
 
     # ---- outputs ---------------------------------------------------------------------------------
+    stage("Writing GeoTIFFs")
     print("\n--- Writing GeoTIFFs ---")
     if FIXED_STRETCH_LO is not None and FIXED_STRETCH_HI is not None:
         lo, hi = float(FIXED_STRETCH_LO), float(FIXED_STRETCH_HI)
@@ -2393,39 +2420,30 @@ def _process(mm, report, t_all):
         report["covered_ha"] = round(npx * grid.res ** 2 / 1e4, 3)
     report["stretch_lo_db"] = round(lo, 2)
     report["stretch_hi_db"] = round(hi, 2)
-    outputs = {}
-    outputs["intensity"] = os.path.join(OUTPUT_DIR, "intensity.tif")
-    write_intensity(outputs["intensity"], grid, live, lo, hi, "merged port + starboard sidescan mosaic")
-    if WRITE_SIDE_RASTERS:
-        for name, fname in (("Port", "port_intensity.tif"), ("Starboard", "star_intensity.tif")):
+    outputs = {"intensity": str(plan.intensity_path)}
+    write_intensity(plan.intensity_path, grid, live, lo, hi, "merged port + starboard sidescan mosaic",
+                    settings.build_overviews)
+    if settings.write_side_rasters:
+        for name, fname in SIDE_RASTERS.items():
             if accs.get(name) is not None:
-                outputs[fname] = os.path.join(OUTPUT_DIR, fname)
-                write_intensity(outputs[fname], grid, [accs[name]], lo, hi, f"{name.lower()} sidescan")
-    if WRITE_TEXTURE:
-        outputs["texture"] = os.path.join(OUTPUT_DIR, "texture.tif")
-        tex = write_texture(outputs["texture"], grid, live)
+                path = plan.processed_dir / fname
+                write_intensity(path, grid, [accs[name]], lo, hi, f"{name.lower()} sidescan",
+                                settings.build_overviews)
+                outputs[fname] = str(path)
+    if settings.write_texture:
+        tex = write_texture(plan.texture_path, grid, live, settings.build_overviews)
         if tex:
+            outputs["texture"] = str(plan.texture_path)
             report["texture_stretch_db"] = [round(tex[0], 3), round(tex[1], 3)]
     report["outputs"] = outputs
     report["seconds"] = round(time.time() - t_all, 1)
-    with open(os.path.join(OUTPUT_DIR, "mosaic_report.json"), "w", encoding="utf-8") as fh:
+    with plan.report_path.open("w", encoding="utf-8") as fh:
         json.dump(report, fh, indent=2, default=str)
 
     print("\n" + "=" * 60)
-    print(f"Done in {time.time() - t_all:.0f} s. Output files saved to: {OUTPUT_DIR}")
+    print(f"Done in {time.time() - t_all:.0f} s. Output files saved to: {plan.processed_dir}")
     print("=" * 60)
     return report
-
-
-def _expand_inputs(args):
-    files = []
-    for a in args:
-        if os.path.isdir(a):
-            files.extend(sorted(os.path.join(a, f) for f in os.listdir(a)
-                                if f.lower().endswith(".rsd")))
-        else:
-            files.append(a)
-    return files
 
 
 # === Execution ===
@@ -2434,7 +2452,7 @@ if __name__ == "__main__":
     print("Garmin Sidescan Mosaic Generator")
     print("=" * 60)
 
-    inputs = _expand_inputs(sys.argv[1:]) if len(sys.argv) > 1 else [RSD_FILE]
+    inputs = expand_inputs(sys.argv[1:]) if len(sys.argv) > 1 else [RSD_FILE]
     missing = [p for p in inputs if not os.path.exists(p)]
     if missing or not inputs:
         for p in missing:

@@ -27,6 +27,8 @@ from docx import Document
 from pyproj import CRS
 from shapely.geometry import shape
 
+from mosaic_job import MosaicSettings
+
 
 REPO_DIR = Path(__file__).resolve().parent
 APPLICATION_AREAS_PATH = REPO_DIR / ""
@@ -197,7 +199,8 @@ def get_output_paths(rsd_file: Path):
 def load_processing_config():
     source = MOSAIC_CONFIG_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(MOSAIC_CONFIG_PATH))
-    config = {}
+    config = {"OUTPUT_RESOLUTION": MosaicSettings.resolution_m,
+              "PORT_CHANNEL_OVERRIDE_ID": MosaicSettings.port_channel_id}
     for node in tree.body:
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
             continue
@@ -260,6 +263,42 @@ def summarize_all_meta(path: Path):
     return summary
 
 
+def recorded_processing_settings(report_path: Path):
+    try:
+        with report_path.open(encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(report, dict):
+        return {}
+    recorded = {}
+    resolution = report.get("resolution_m")
+    if type(resolution) in (int, float) and 0 < resolution < math.inf:
+        recorded["OUTPUT_RESOLUTION"] = resolution
+    settings = report.get("settings")
+    if isinstance(settings, dict) and "port_channel_id" in settings:
+        channel = settings["port_channel_id"]
+        if channel is None or (type(channel) is int and channel >= 0):
+            recorded["PORT_CHANNEL_OVERRIDE_ID"] = channel
+    return recorded
+
+
+def summarize_processing_config(tracks, defaults):
+    """Keep scalar values for uniform outings and list the values of mixed settings."""
+    config = defaults.copy()
+    for key in ("OUTPUT_RESOLUTION", "PORT_CHANNEL_OVERRIDE_ID"):
+        values = {track["support"].get("recorded_settings", {}).get(key, defaults.get(key))
+                  for track in tracks}
+        if len(values) == 1:
+            config[key] = values.pop()
+        elif values:
+            labels = [str(value) for value in sorted(v for v in values if v is not None)]
+            if None in values:
+                labels.insert(0, "Auto" if key == "PORT_CHANNEL_OVERRIDE_ID" else "n/a")
+            config[key] = ", ".join(labels)
+    return config
+
+
 @lru_cache(maxsize=None)
 def load_track_support_metadata(rsd_path_str: str):
     rsd_file = Path(rsd_path_str)
@@ -269,6 +308,7 @@ def load_track_support_metadata(rsd_path_str: str):
     intensity_path = processed_dir / "intensity.tif"
 
     return {
+        "recorded_settings": recorded_processing_settings(processed_dir / "mosaic_report.json"),
         "dat_meta_path": meta_dir / "DAT_meta.csv",
         "all_meta_path": meta_dir / "All-Garmin-Sonar-MetaData.csv",
         "intensity_path": intensity_path,
@@ -502,6 +542,7 @@ def build_outing_row(area, local_date, tracks, processing_config):
     weather = average_over_window(weather_payload, WEATHER_HOURLY, start_utc, end_utc)
     marine = average_over_window(marine_payload, MARINE_HOURLY, start_utc, end_utc)
     track_summary = summarize_track_set(area, tracks)
+    processing_config = summarize_processing_config(tracks, processing_config)
 
     return {
         "area_name": area["name"],
@@ -629,6 +670,7 @@ def build_findings_summary(area, rows_for_area, tracks_for_area, track_summary):
 def write_area_report_docx(area, rows_for_area, tracks_for_area, processing_config, out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     track_summary = summarize_track_set(area, tracks_for_area)
+    processing_config = summarize_processing_config(tracks_for_area, processing_config)
     report_path = out_dir / f"{area['safe_name']}.docx"
 
     doc = Document()
