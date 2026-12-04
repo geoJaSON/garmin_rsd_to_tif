@@ -11,7 +11,7 @@ import webbrowser
 
 from pyproj import Geod, Transformer
 
-from mosaic_map_raster import read_raster_info, read_viewport
+from mosaic_map_raster import DEPTH_COLORS, read_raster_info, read_viewport
 from mosaic_map_tiles import read_basemap
 from mosaic_ui_widgets import ACCENT, CANVAS, INK, PAPER, tooltip
 
@@ -120,10 +120,27 @@ class MosaicMap(tk.Toplevel):
         self.path, self.info = Path(path), info
         for widget in self.legend.winfo_children():
             widget.destroy()
-        if info.legend:
+        if info.depth_range is not None:
+            low, high = info.depth_range
+            ttk.Label(self.legend, text="Depth (m)").pack(side="left", padx=(2, 6))
+            low_text, high_text = f"{low:.2f}", f"{high:.2f}"
+            if low != high and low_text == high_text:
+                low_text, high_text = f"{low:.9g}", f"{high:.9g}"
+            ttk.Label(self.legend, text=low_text).pack(side="left")
+            width = 72 if high > low else 12
+            ramp = tk.Canvas(self.legend, width=width, height=9, highlightthickness=0)
+            ramp.pack(side="left", padx=4)
+            for x in range(width):
+                index = round(255 * x / (width - 1)) if high > low else 128
+                color = "#%02x%02x%02x" % tuple(DEPTH_COLORS[index])
+                ramp.create_line(x, 0, x, 9, fill=color)
+            if high > low:
+                ttk.Label(self.legend, text=high_text).pack(side="left", padx=(0, 2))
+        elif info.legend:
             for label, color in info.legend:
                 tk.Frame(self.legend, background=color, width=11, height=11).pack(side="left", padx=(4, 3))
                 ttk.Label(self.legend, text=label).pack(side="left", padx=(0, 4))
+        if info.legend or info.depth_range is not None:
             self.legend.place(x=6, rely=1, y=-6, anchor="sw")
         else:
             self.legend.place_forget()
@@ -272,7 +289,7 @@ class MosaicMap(tk.Toplevel):
         size = (self.canvas.winfo_width(), self.canvas.winfo_height())
         self._cancel = Event()
         self._render_started = monotonic()
-        self._tasks["raster"] = self._raster_pool.submit(read_viewport, self.path, bounds, size)
+        self._tasks["raster"] = self._raster_pool.submit(read_viewport, self.path, bounds, size, self.info)
         if self.street.get():
             self._tasks["streets"] = self._tile_pool.submit(read_basemap, bounds, size, self._cancel.is_set)
         self._poll()

@@ -22,10 +22,11 @@ class MosaicSettings:
     starboard_channel_id: Optional[int] = None
     apply_destripe: bool = True
     apply_speckle_filter: bool = True
+    write_dem: bool = False
 
     def __post_init__(self):
         for key in ("write_side_rasters", "write_texture", "write_metadata_csv", "build_overviews",
-                    "apply_destripe", "apply_speckle_filter"):
+                    "apply_destripe", "apply_speckle_filter", "write_dem"):
             if not isinstance(getattr(self, key), bool):
                 raise ValueError(f"{key} must be true or false")
         for key in ("resolution_m", "salinity_ppt", "swath_limit_m", "offset_forward_m", "offset_starboard_m"):
@@ -84,14 +85,20 @@ class OutputPlan:
     def texture_path(self):
         return self.processed_dir / "texture.tif"
 
+    @property
+    def dem_path(self):
+        return self.processed_dir / "dem.tif"
+
     def expected_files(self, settings, *, port=True, starboard=True):
-        """List potential products. Side products depend on the recording."""
+        """List potential products, including those that depend on available data."""
         paths = [self.intensity_path, self.observation_support_path, self.report_path]
         sides = [name for name, available in (("Port", port), ("Starboard", starboard)) if available]
         if settings.write_side_rasters:
             paths.extend(self.processed_dir / SIDE_RASTERS[name] for name in sides)
         if settings.write_texture:
             paths.append(self.texture_path)
+        if settings.write_dem:
+            paths.append(self.dem_path)
         if settings.write_metadata_csv:
             paths.extend(self.meta_dir / name for name in (ALL_METADATA, UNIT_METADATA, CHANNEL_METADATA))
             paths.extend(self.meta_dir / SIDE_METADATA[name] for name in sides)

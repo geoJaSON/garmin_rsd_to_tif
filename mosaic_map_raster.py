@@ -1,5 +1,7 @@
 """Georeferenced mosaic layers in Web Mercator or the recording's native UTM zone."""
 
+from __future__ import annotations
+
 from contextlib import ExitStack
 from dataclasses import dataclass
 import json
@@ -18,6 +20,11 @@ from rasterio.warp import calculate_default_transform, transform_bounds
 DISPLAY_CRS = "EPSG:3857"
 _MERCATOR_LIMIT = math.pi * 6378137.0
 _MERCATOR_LATITUDE = math.degrees(math.atan(math.sinh(math.pi)))
+_DEPTH_STOPS = np.array([(208, 241, 211), (105, 195, 183), (42, 132, 161), (29, 78, 118), (20, 42, 74)])
+DEPTH_COLORS = np.column_stack([
+    np.interp(np.linspace(0, 1, 256), np.linspace(0, 1, len(_DEPTH_STOPS)), channel)
+    for channel in _DEPTH_STOPS.T
+]).round().astype(np.uint8)
 
 
 @dataclass(frozen=True)
@@ -29,6 +36,7 @@ class RasterInfo:
     height: int
     street_compatible: bool = True
     legend: tuple[tuple[str, str], ...] = ()   # (class label, RGB hex) entries
+    depth_range: tuple[float, float] | None = None   # full-layer range in metres, positive down
 
     @property
     def display_crs(self):
@@ -40,9 +48,33 @@ def _valid_bounds(bounds):
     return all(math.isfinite(v) for v in bounds) and east > west and north > south
 
 
+def _depth_range(src):
+    tags = src.tags(1)
+    try:
+        low, high = float(tags["STATISTICS_MINIMUM"]), float(tags["STATISTICS_MAXIMUM"])
+        if math.isfinite(low) and math.isfinite(high) and low <= high:
+            return low, high
+    except (KeyError, TypeError, ValueError):
+        pass
+    # Older depth exports carry no statistics. Read the native blocks once
+    # so sparse coverage and overview averaging cannot change the scale.
+    low, high = math.inf, -math.inf
+    for _, window in src.block_windows(1):
+        values = src.read(1, window=window, masked=True).compressed()
+        values = values[np.isfinite(values)]
+        if values.size:
+            low = min(low, float(values.min()))
+            high = max(high, float(values.max()))
+    if low > high:
+        raise ValueError("The depth GeoTIFF contains no valid soundings.")
+    return low, high
+
+
 def _raster_info(src):
-    if src.count != 1 or src.dtypes[0] != "uint8":
-        raise ValueError("Choose a single-band, 8-bit mosaic GeoTIFF.")
+    depth = (src.count == 1 and src.dtypes[0] == "float32" and src.units[0] == "m"
+             and src.tags().get("POSITIVE", "").strip().lower() == "down")
+    if src.count != 1 or (src.dtypes[0] != "uint8" and not depth):
+        raise ValueError("Choose an 8-bit mosaic or a single-band instrument-depth GeoTIFF in metres.")
     if src.crs is None:
         raise ValueError("The raster has no coordinate reference system.")
     if not _valid_bounds(src.bounds):
@@ -86,17 +118,17 @@ def _raster_info(src):
                            for i, color in sorted(palette.items())
                            if i != src.nodata and isinstance(entries.get(str(i)), str))
     return RasterInfo(tuple(bounds), pixel_size, src.crs.to_string(), src.width, src.height,
-                      street_compatible, legend)
+                      street_compatible, legend, _depth_range(src) if depth else None)
 
 
 def read_raster_info(path):
-    """Read the extent and resolution without loading any raster pixels."""
+    """Read map geometry and layer-wide display information."""
     with rasterio.open(path) as src:
         return _raster_info(src)
 
 
-def read_viewport(path, bounds, size):
-    """Render a georeferenced grayscale or palette layer to a transparent PNG."""
+def read_viewport(path, bounds, size, info=None):
+    """Render a georeferenced intensity, category or depth layer to a transparent PNG."""
     width, height = (index(value) for value in size)
     if width <= 0 or height <= 0 or not _valid_bounds(bounds):
         raise ValueError("The map viewport must have positive dimensions and finite bounds.")
@@ -105,7 +137,8 @@ def read_viewport(path, bounds, size):
 
     with ExitStack() as files:
         src = files.enter_context(rasterio.open(path))
-        info = _raster_info(src)
+        if info is None:
+            info = _raster_info(src)
         palette = src.colormap(1) if src.colorinterp[0] == ColorInterp.palette else None
         left, bottom, right, top = info.bounds
         if west >= right or east <= left or south >= top or north <= bottom:
@@ -122,7 +155,20 @@ def read_viewport(path, bounds, size):
                            width=width, height=height, add_alpha=True,
                            resampling=Resampling.nearest, warp_mem_limit=32) as view:
                 bands = view.read((1, 2))
-        if palette:
+        if info.depth_range is not None:
+            values, alpha = bands
+            valid = (alpha > 0) & np.isfinite(values)
+            low, high = info.depth_range
+            pixels = np.zeros((height, width, 4), dtype=np.uint8)
+            if high == low:
+                pixels[valid, :3] = DEPTH_COLORS[128]
+            else:
+                scaled = (values[valid].astype(np.float64) - low) / (high - low)
+                indices = np.rint(np.clip(scaled, 0, 1) * 255).astype(np.uint8)
+                pixels[valid, :3] = DEPTH_COLORS[indices]
+            pixels[valid, 3] = 255
+            bands = np.moveaxis(pixels, -1, 0)
+        elif palette:
             colors = np.zeros((256, 4), dtype="uint8")
             for index_value, rgba in palette.items():
                 colors[index_value] = rgba

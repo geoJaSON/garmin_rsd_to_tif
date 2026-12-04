@@ -17,6 +17,15 @@ from mosaic_ui_widgets import ACCENT, MUTED, PAPER, style_window, tooltip
 from mosaic_worker import load_thumbnail, start_job
 
 
+PRODUCT_OPTIONS = (
+    ("write_side_rasters", "Individual side rasters", "Write one intensity raster for each usable side."),
+    ("write_texture", "Texture raster", "Write a raster of local backscatter variation."),
+    ("write_dem", "Bathymetric DEM", "Grid instrument-reported depths at 5 m spacing. Depths are in metres "
+     "and increase downward. Areas without nearby soundings stay blank."),
+    ("write_metadata_csv", "Metadata CSVs", "Write per-ping, channel, and recording metadata."),
+)
+
+
 @dataclass
 class Recording:
     path: Path
@@ -25,6 +34,12 @@ class Recording:
     plan: Optional[OutputPlan] = None
     settings: Optional[MosaicSettings] = None
     report: Optional[dict] = None
+
+
+def product_warnings(report):
+    return "\n".join(f"{label}: {report[key]}" for key, label in
+                     (("metadata_warning", "Metadata CSVs"), ("dem_warning", "Bathymetric DEM"))
+                     if report.get(key))
 
 
 def file_size(n):
@@ -62,7 +77,7 @@ class MosaicApp:
 
         self.pixel_size = tk.StringVar(value=f"{self.settings.resolution_m * 100:g}")
         self.products = {name: tk.BooleanVar(value=getattr(self.settings, name))
-                         for name in ("write_side_rasters", "write_texture", "write_metadata_csv")}
+                         for name, _, _ in PRODUCT_OPTIONS}
         self.destination = tk.StringVar(value="Beside each recording")
         self.base_path = tk.StringVar()
         self.settings_widgets = []
@@ -204,32 +219,30 @@ class MosaicApp:
         pixel = ttk.Entry(units, textvariable=self.pixel_size, width=8)
         pixel.pack(side="left")
         ttk.Label(units, text="cm/pixel", style="Muted.TLabel").pack(side="left", padx=8)
-        tooltip(pixel, "Ground distance represented by one pixel. Smaller pixels produce larger rasters.")
+        tooltip(pixel, "Ground distance represented by one sonar mosaic pixel. Smaller pixels produce larger mosaics.")
         self.settings_widgets.append(pixel)
 
         ttk.Label(pane, text="Products", style="Field.TLabel").grid(row=3, sticky="w", pady=(20, 5))
-        for row, (key, title, tip) in enumerate((
-                ("write_side_rasters", "Individual side rasters", "Write one intensity raster for each usable side."),
-                ("write_texture", "Texture raster", "Write a raster of local backscatter variation."),
-                ("write_metadata_csv", "Metadata CSVs", "Write per-ping, channel, and recording metadata.")), 4):
+        for row, (key, title, tip) in enumerate(PRODUCT_OPTIONS, 4):
             control = ttk.Checkbutton(pane, text=title, variable=self.products[key])
             control.grid(row=row, sticky="w")
             self.settings_widgets.append(control)
             tooltip(control, tip)
-        ttk.Label(pane, text="Destination", style="Field.TLabel").grid(row=7, sticky="w", pady=(20, 6))
+        dest_row = 4 + len(PRODUCT_OPTIONS)
+        ttk.Label(pane, text="Destination", style="Field.TLabel").grid(row=dest_row, sticky="w", pady=(20, 6))
         self.dest_label = ttk.Entry(pane, textvariable=self.destination, state="readonly", width=25)
-        self.dest_label.grid(row=8, column=0, sticky="ew")
+        self.dest_label.grid(row=dest_row + 1, column=0, sticky="ew")
         tooltip(self.dest_label, self.destination.get)
         actions = ttk.Frame(pane)
-        actions.grid(row=9, sticky="w", pady=(6, 0))
+        actions.grid(row=dest_row + 2, sticky="w", pady=(6, 0))
         browse = ttk.Button(actions, text="Browse…", command=self.pick_destination)
         browse.pack(side="left")
         self.reset_dest = ttk.Button(actions, text="Reset", command=lambda: self.set_destination(None))
         self.settings_widgets.extend((browse, self.reset_dest))
         tooltip(self.reset_dest, "Write beside each input recording.")
-        ttk.Separator(pane).grid(row=10, sticky="ew", pady=(22, 14))
+        ttk.Separator(pane).grid(row=dest_row + 3, sticky="ew", pady=(22, 14))
         advanced = ttk.Button(pane, text="Advanced settings…", command=self.advanced)
-        advanced.grid(row=11, sticky="w")
+        advanced.grid(row=dest_row + 4, sticky="w")
         self.settings_widgets.append(advanced)
 
     def _selected(self):
@@ -396,8 +409,7 @@ class MosaicApp:
         self.base_path.set(str(plan.base_dir))
         self.path_entry.xview_moveto(1)
         self.open_button.state(["!disabled"] if plan.base_dir.is_dir() else ["disabled"])
-        warning = (item.report or {}).get("metadata_warning")
-        notice = item.error or (f"Metadata CSVs: {warning}" if warning else "")
+        notice = item.error or product_warnings(item.report or {})
         if notice:
             self.notice.configure(text=notice)
             self.notice.grid()
@@ -434,7 +446,7 @@ class MosaicApp:
             if not actual:
                 if path.exists() or path.is_symlink():
                     label, tag = "Exists", "existing"
-                elif path.name.startswith(("port_", "star_", "B002_", "B003_")):
+                elif path == plan.dem_path or path.name.startswith(("port_", "star_", "B002_", "B003_")):
                     label, tag = "If available", "conditional"
             self.files.insert(directory, "end", text=path.name, values=(label,), tags=(tag,) if tag else ())
 
@@ -596,7 +608,7 @@ class MosaicApp:
         item = self.records[self.running]
         if event["type"] == "done":
             item.report = event["report"]
-            status = "Finished with warnings" if item.report.get("metadata_warning") else "Finished"
+            status = "Finished with warnings" if product_warnings(item.report) else "Finished"
             self._status(self.running, status, "finished")
         else:
             item.error = event["message"]

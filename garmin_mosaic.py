@@ -32,18 +32,22 @@ Outputs (in garmin_output_<name>/processed/)
 3. texture.tif                           local standard deviation of mosaic brightness (dB)
 4. mosaic_report.json                    parameters decoded / measured / used
 5. observation_support.tif               observed, reconstructed and mixed coverage
+6. dem.tif                               optional instrument depth in metres on a 5 m grid
 and garmin_output_<name>/meta/*.csv with the decoded per-ping metadata.
-All rasters are 8-bit (0 = no data), tiled, LZW-compressed, with overviews.
+The intensity, texture and observation-support rasters are 8-bit (0 = no data).
+The DEM stores positive-down depths as float32.
 Intensity is linear in dB with the typical seabed at a mid grey; the dB range
 mapped to 1..255 is recorded in the report and the GeoTIFF tags.
 
 Usage
     python garmin_mosaic.py                  # uses RSD_FILE / GARMIN_RSD_FILE
     python garmin_mosaic.py a.RSD b.RSD dir  # files and/or folders of .RSD files
+    python garmin_mosaic.py --dem a.RSD      # include a bathymetric DEM
 """
 
+import argparse
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import datetime
 import json
 import math
@@ -96,6 +100,7 @@ RSD_FILE = os.environ.get("GARMIN_RSD_FILE", r"C:\Users\jason\Downloads\11MAY26-
 OUTPUT_RESOLUTION = MosaicSettings.resolution_m  # metres per pixel
 WRITE_SIDE_RASTERS = MosaicSettings.write_side_rasters  # also write port_intensity.tif / star_intensity.tif
 WRITE_TEXTURE = MosaicSettings.write_texture  # write texture.tif
+WRITE_DEM = MosaicSettings.write_dem  # write dem.tif from downward soundings
 WRITE_METADATA_CSV = MosaicSettings.write_metadata_csv  # write meta/All-Garmin-Sonar-MetaData.csv etc.
 BUILD_OVERVIEWS = MosaicSettings.build_overviews  # internal pyramids (fast display in QGIS/ArcGIS)
 
@@ -629,6 +634,45 @@ def select_side_channels(channels, port_override=PORT_CHANNEL_OVERRIDE_ID, star_
                 print(f"  NOTE: additional {side} sidescan channels present ({others}); "
                       f"using {picked[side]}. Set the *_CHANNEL_OVERRIDE_ID to change.")
     return picked.get("port"), picked.get("star")
+
+
+def collect_dem_soundings(mm, rec, depths, channels, track, settings):
+    """Select one downward beam's recorded instrument depths and vessel positions."""
+    depth = depths["depth_m"]
+    first = np.fmax(depths["first_m"], 0.0)
+    in_range = ((rec["state"] == 2) & (rec["n_samples"] > 0) & np.isfinite(depth)
+                & np.isfinite(depths["last_m"]) & (depth > first) & (depth < depths["last_m"]))
+    candidates = sorted((c for c in channels.values() if c["beam"] in (1, 4)),
+                        key=lambda c: (c["beam"], -c["pings"], c["channel_id"]))
+    for channel in candidates:
+        cid = channel["channel_id"]
+        beam = channel["beam"]
+        rows = np.flatnonzero(in_range & (rec["chan"] == cid)
+                              & ((rec["beam"] == beam) | (rec["beam"] < 0)))
+        if not rows.size:
+            continue
+        nav = track.at(rec["tms"][rows] / 1000.0)
+        keep = np.flatnonzero(nav["valid"] & (nav["speed"] >= MIN_SPEED_MS))
+        if VERIFY_CRC:
+            selected = rows[keep]
+            starts = rec["off"][selected] + rec["body_off"][selected]
+            sizes = rec["dsize"][selected]
+            crcs = rec["data_crc"][selected]
+            crc_ok = np.fromiter(
+                (garmin_crc(mm[start:start + size]) == crc for start, size, crc in zip(starts, sizes, crcs)),
+                dtype=bool, count=len(selected))
+            keep = keep[crc_ok]
+        if not keep.size:
+            continue
+        # An automatic sidescan alignment may absorb timing bias specific to that imagery.
+        forward = settings.offset_forward_m or 0.0
+        starboard = settings.offset_starboard_m or 0.0
+        position = {"pe": nav["e"][keep], "pn": nav["n"][keep], "heading": nav["heading"][keep]}
+        eastings, northings = transducer_position(position, forward, starboard)
+        return {"eastings": eastings, "northings": northings, "depths_m": depth[rows[keep]],
+                "source_channel": cid, "source_beam": channel["beam_name"],
+                "offset_forward_m": forward, "offset_starboard_m": starboard}
+    return None
 
 
 def load_samples(mm, rec, idx, label):
@@ -2454,7 +2498,7 @@ def configured_settings():
     """Use any local CLI overrides from the configuration block."""
     return MosaicSettings(
         resolution_m=OUTPUT_RESOLUTION, write_side_rasters=WRITE_SIDE_RASTERS,
-        write_texture=WRITE_TEXTURE, write_metadata_csv=WRITE_METADATA_CSV,
+        write_texture=WRITE_TEXTURE, write_dem=WRITE_DEM, write_metadata_csv=WRITE_METADATA_CSV,
         build_overviews=BUILD_OVERVIEWS, altitude_source=ALTITUDE_SOURCE.lower(),
         swath_limit_m=SWATH_LIMIT_M, salinity_ppt=SALINITY_PPT,
         offset_forward_m=TRANSDUCER_OFFSET_FORWARD_M, offset_starboard_m=TRANSDUCER_OFFSET_STARBOARD_M,
@@ -2597,6 +2641,11 @@ def _process(mm, report, t_all, settings, plan, on_stage):
             report["metadata_warning"] = str(exc)
             print(f"  WARNING: could not write metadata CSV ({exc})")
 
+    dem_soundings = None
+    if settings.write_dem:
+        stage("Reading depth soundings")
+        dem_soundings = collect_dem_soundings(mm, rec, depths, channels, track, settings)
+
     # ---- process each side ------------------------------------------------------------------
     products = {}
     for name, (side, sign, hoff, cinfo) in sides.items():
@@ -2692,6 +2741,22 @@ def _process(mm, report, t_all, settings, plan, on_stage):
         if tex:
             outputs["texture"] = str(plan.texture_path)
             report["texture_stretch_db"] = [round(tex[0], 3), round(tex[1], 3)]
+    if settings.write_dem:
+        if dem_soundings is None:
+            report["dem_warning"] = "No traditional or down-imaging channel supplied usable depth soundings."
+        else:
+            stage("Writing bathymetric DEM")
+            try:
+                from mosaic_dem import write_depth_dem
+
+                report["dem"] = write_depth_dem(plan.dem_path, crs=crs, survey=report["file"],
+                                                build_overviews=settings.build_overviews, **dem_soundings)
+                outputs["dem"] = str(plan.dem_path)
+                print(f"  Wrote {plan.dem_path} ({report['dem']['soundings']:,} depth soundings)")
+            except (ImportError, ValueError, OSError, rasterio.errors.RasterioError) as exc:
+                report["dem_warning"] = str(exc)
+        if "dem_warning" in report:
+            print(f"  WARNING: DEM skipped. {report['dem_warning']}")
     report["outputs"] = outputs
     report["seconds"] = round(time.time() - t_all, 1)
     with plan.report_path.open("w", encoding="utf-8") as fh:
@@ -2705,11 +2770,16 @@ def _process(mm, report, t_all, settings, plan, on_stage):
 
 # === Execution ===
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Convert Garmin sidescan recordings to GeoTIFF mosaics.")
+    parser.add_argument("--dem", action=argparse.BooleanOptionalAction, default=WRITE_DEM,
+                        help="include a 5 m bathymetric depth GeoTIFF from downward soundings")
+    parser.add_argument("paths", nargs="*", help="RSD files or folders containing recordings")
+    args = parser.parse_intermixed_args()
     print("=" * 60)
     print("Garmin Sidescan Mosaic Generator")
     print("=" * 60)
 
-    inputs = expand_inputs(sys.argv[1:]) if len(sys.argv) > 1 else [RSD_FILE]
+    inputs = expand_inputs(args.paths) if args.paths else [RSD_FILE]
     missing = [p for p in inputs if not os.path.exists(p)]
     if missing or not inputs:
         for p in missing:
@@ -2719,9 +2789,10 @@ if __name__ == "__main__":
         sys.exit(1)
 
     failed = 0
+    settings = replace(configured_settings(), write_dem=args.dem)
     for path in inputs:
         try:
-            process_single_rsd(path)
+            process_single_rsd(path, settings=settings)
         except Exception as exc:
             failed += 1
             print(f"\nERROR processing {path}: {exc}")
