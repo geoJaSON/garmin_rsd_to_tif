@@ -1,2181 +1,2431 @@
 """
-Garmin RSD Texture Mapper
+Garmin RSD Sidescan Mosaic Generator
 -------------------------------------------------------------------
-Optimized for high-quality sidescan mosaic output with:
-- TVG (Time Varied Gain) correction in dB space
-- Slant-to-ground range correction with nadir masking
-- Empirical Gain Normalization (EGN)
-- Despeckle filtering
-- Float32 pipeline (avoids cumulative uint8 quantization)
-- Per-ping metadata (range, sample count, pixel size)
-- Auto-detect UTM projection (no Web Mercator distortion)
-- Interpolated gap filling between pings
-- Port/starboard merge into single mosaic
+Reads a Garmin .RSD sonar recording directly (no external converter) and
+builds georeferenced sidescan mosaics from the parameters stored in the file.
 
-Outputs:
-1. port_intensity.tif / star_intensity.tif: Individual side backscatter
-2. intensity.tif: Merged port+starboard backscatter mosaic
-3. texture.tif: Merged local-std texture map (High = rough/hard, Low = smooth/soft)
+Pipeline
+1. Native RSD reader: file header (unit, frequency) and every record's header
+   and body (time, position, bottom depth, sample range, sample count, beam
+   id / side, beamwidth, water temperature), CRC-checked. Sonar samples are
+   read from the start of each record's sample block (16-bit little-endian).
+2. Navigation: the positions of all channels are merged into one track,
+   projected to UTM and smoothed; heading is the smoothed course.
+3. Altitude: the per-ping bottom depth recorded by the unit, checked against
+   the first seabed return in the sidescan data (which is tracked instead when
+   the file holds no depth).
+4. Radiometry in dB: the samples are log-encoded and already carry the unit's
+   time-varied gain, so only the residual range law (cylindrical spreading +
+   absorption for the recorded frequency / temperature) is applied, followed
+   by an empirical angular response + range residual per side, removal of
+   ping-to-ping stripes, and repair of pings that lost signal.
+5. Slant-to-ground range correction with the per-ping altitude; speckle
+   reduction matched to the along-track beam footprint.
+6. Transducer position: the offset between the GPS antenna and the transducer
+   is measured by registering lines run in opposite directions (or taken from
+   the configuration) and applied to every ping.
+7. Quality-weighted mosaicking: every sample is drawn with a weight that
+   favours good geometry, so overlapping lines blend instead of the first
+   line simply winning.
+
+Outputs (in garmin_output_<name>/processed/)
+1. intensity.tif                         merged port+starboard backscatter mosaic
+2. port_intensity.tif / star_intensity.tif   individual sides
+3. texture.tif                           local roughness (std-dev of dB) of the mosaic
+4. mosaic_report.json                    parameters decoded / measured / used
+and garmin_output_<name>/meta/*.csv with the decoded per-ping metadata.
+All rasters are 8-bit (0 = no data), tiled, LZW-compressed, with overviews;
+the dB range mapped to 1..255 is recorded in the report and the GeoTIFF tags.
+
+Usage
+    python garmin_mosaic.py                  # uses RSD_FILE / GARMIN_RSD_FILE
+    python garmin_mosaic.py a.RSD b.RSD dir  # files and/or folders of .RSD files
 """
 
-import numpy as np
-import pandas as pd
-import os
-import sys
+import datetime
+import json
 import math
+import mmap
+import os
+import struct
+import sys
+import time
 import traceback
-from scipy.interpolate import interp1d
-from scipy.ndimage import median_filter, uniform_filter
+import warnings
+import zlib
+
+import numpy as np
 import rasterio
-from rasterio.transform import from_origin
-from tqdm import tqdm
+import scipy.fft as sfft
 from pyproj import CRS, Transformer
+from rasterio.enums import Resampling
+from rasterio.transform import from_origin
+from rasterio.windows import Window
+from scipy.ndimage import (
+    gaussian_filter,
+    gaussian_filter1d,
+    maximum_filter1d,
+    median_filter,
+    minimum_filter1d,
+    uniform_filter,
+    uniform_filter1d,
+)
+
+try:
+    from tqdm import tqdm
+except ImportError:  # progress bars are optional
+    tqdm = None
 
 
-# === Configuration ===
-# Point INPUT_PATH to a single .RSD file, or a directory containing multiple .RSD files.
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+
+# Path to your Garmin .RSD file (override with the GARMIN_RSD_FILE environment
+# variable or by passing paths on the command line).
 RSD_FILE = os.environ.get("GARMIN_RSD_FILE", r"C:\Users\jason\Downloads\11MAY26-1637-01.RSD")
 
-RSD_BASENAME = os.path.splitext(os.path.basename(RSD_FILE))[0]
-RSD_PARENT_DIR = os.path.dirname(RSD_FILE)
-OUTPUT_BASE_DIR = os.path.join(RSD_PARENT_DIR, f"garmin_output_{RSD_BASENAME}")
-META_DIR = os.path.join(OUTPUT_BASE_DIR, "meta")
-OUTPUT_DIR = os.path.join(OUTPUT_BASE_DIR, "processed")
-ALL_META_FILE = os.path.join(META_DIR, "All-Garmin-Sonar-MetaData.csv")
+# --- Output ------------------------------------------------------------------
+OUTPUT_RESOLUTION = 0.05          # metres per pixel
+WRITE_SIDE_RASTERS = True         # also write port_intensity.tif / star_intensity.tif
+WRITE_TEXTURE = True              # write texture.tif
+WRITE_METADATA_CSV = True         # write meta/All-Garmin-Sonar-MetaData.csv etc.
+BUILD_OVERVIEWS = True            # internal pyramids (fast display in QGIS/ArcGIS)
 
-# Processing Parameters
-OUTPUT_RESOLUTION = 0.05    # 5cm per pixel
-TEXTURE_WINDOW_SIZE = 15    # Texture analysis window (~1.5m at 5cm res)
-MAX_RANGE_FALLBACK = None   # Fallback if per-ping max_range not in metadata
-PORT_MAX_RANGE_OVERRIDE_M = None      # Force port swath width; set to None to use per-ping metadata
-STARBOARD_MAX_RANGE_OVERRIDE_M = None  # Force starboard swath width; set to None to use per-ping metadata
-PORT_RANGE_SCALE = 1.0                 # Additional multiplicative range tuning for port
-STARBOARD_RANGE_SCALE = 1.0            # Additional multiplicative range tuning for starboard
+# --- Channel selection -------------------------------------------------------
+# Sides are identified from the beam id / beam angle stored in each record.
+# Set a channel id here only to force a specific channel.
+PORT_CHANNEL_OVERRIDE_ID = None
+STAR_CHANNEL_OVERRIDE_ID = None
 
-# Radiometric Corrections
-APPLY_TVG = True
-TVG_SPREADING_DB = 30.0     # Spreading loss compensation (20-40 dB typical for sidescan)
-ABSORPTION_COEFF = 0.05     # dB/m (0.03-0.06 freshwater, 0.1-0.2 seawater at 455kHz)
-APPLY_DESPECKLE = True
-DESPECKLE_SIZE = 3           # Median filter kernel (3x3)
-APPLY_LEE_FILTER = True      # Adaptive speckle suppression on waterfall
-LEE_WINDOW_SIZE = 7          # Local window size for Lee filter
+# --- Range / geometry --------------------------------------------------------
+# The slant range of every ping is read from the file (first/last sample depth).
+MAX_RANGE_FALLBACK = None               # metres; only used if the file has no range
+PORT_MAX_RANGE_OVERRIDE_M = None        # force a slant range (metres); None = from file
+STARBOARD_MAX_RANGE_OVERRIDE_M = None
+PORT_RANGE_SCALE = 1.0                  # multiply decoded ranges (sound-speed tweak)
+STARBOARD_RANGE_SCALE = 1.0
+SWATH_LIMIT_M = None                    # keep only ground ranges below this; None = all
 
-# Navigation
-HEADING_SMOOTH_WINDOW = 100  # Heading smoothing window (pings)
-MIN_SPEED_MS = 0.3           # Skip pings below this speed (m/s), 0 to disable
+# Altitude of the transducer above the seabed, used for slant-range correction.
+#   "auto"     : recorded bottom depth, checked against the sidescan first return
+#   "recorded" : recorded bottom depth exactly as stored
+#   "sidescan" : track the first seabed return in the sidescan data itself
+ALTITUDE_SOURCE = "auto"
+ALTITUDE_OFFSET_M = None          # metres added to the recorded depth; None = auto
+NADIR_MARGIN_M = 0.05             # slant-range guard after the first bottom return
+NADIR_FILL = True                 # extend the first valid sample inward to the track line
+BLANKING_M = 0.15                 # ignore samples closer than this (transmit pulse)
 
-# Gap filling
-FILL_GAPS = True
-MAX_FILL_DISTANCE = 2.0     # Max interpolation distance between pings (meters)
-OVERLAP_POLICY = "first"    # "first" keeps earliest painted pixel, "last" overwrites with newest
-
-# Nadir zone
-NADIR_MASK_BINS = 2          # Zero out first N ground-range bins (nadir artifact)
-NADIR_ALTITUDE_FACTOR = 0.0  # Extra nadir mask from altitude: bins = altitude*factor/resolution
-
-# Downscan-based nadir fill (paints bottom-return intensity along the boat track
-# to close the sidescan nadir gap with real acoustic data)
-APPLY_DOWNSCAN_NADIR_FILL = True
-DOWNSCAN_META_NAME = "B001_ds_hifreq_meta.csv"  # alt: "B004_ds_vhifreq_meta.csv"
-DOWNSCAN_STRIP_WIDTH_M = 0.6       # cross-track paint width centered on boat
-DOWNSCAN_BOTTOM_WINDOW_M = 0.25    # vertical averaging window around bottom return
-DOWNSCAN_PAYLOAD_MODE_OVERRIDE = "auto"  # "auto" or specific mode
-
-# Raster gap fill (post-processing to close single-pixel gaps from scan line divergence)
-GAP_FILL_PASSES = 3          # Iterative neighbor-mean fill passes (0 to disable, 2-3 typical)
-
-# Contrast stretch & Color Calibration
-STRETCH_LOW_PCT = 2          # Lower percentile for output contrast stretch (if dynamic)
-STRETCH_HIGH_PCT = 98        # Upper percentile for output contrast stretch (if dynamic)
-APPLY_LOG_COMPRESSION = True  # Log-compress before percentile stretch
-LOG_COMPRESSION_SCALE = 6.0   # Higher = stronger highlight compression
-
-# Set to fixed floats (e.g. LO=0.0, HI=0.8) to lock brightness consistently across different passes.
-FIXED_STRETCH_LO = None       
-FIXED_STRETCH_HI = None
-
-# Record/payload decoding
-PAYLOAD_PROBE_PINGS = 150     # Number of pings used to auto-select payload decoding mode
-FALLBACK_SAMPLE_COUNT = 2048  # Fallback sample count when metadata ping_cnt is missing
-PAYLOAD_MODES = [
-    "u8_tail", "u8_even", "u8_odd", "u16_le", "u16_be", "u16_le_hi", "u16_le_lo",
-    "son_u8", "son_even", "son_odd", "son_u16_le", "son_u16_be",
-]
-PAYLOAD_EXTRA_MODES = [
-    "u8_tail_s16", "u8_even_s16", "u8_odd_s16", "u16_le_s16", "u16_be_s16",
-    "u8_tail_s23", "u8_even_s23", "u8_odd_s23", "u16_le_s23", "u16_be_s23",
-    "u8_tail_s24", "u8_even_s24", "u8_odd_s24", "u16_le_s24", "u16_be_s24",
-    "u8_tail_s32", "u8_even_s32", "u8_odd_s32", "u16_le_s32", "u16_be_s32",
-]
-PAYLOAD_MODE_OVERRIDE_PORT = "son_u16_le"       # "auto" or one of PAYLOAD_MODES
-PAYLOAD_MODE_OVERRIDE_STARBOARD = "son_u16_le"  # "auto" or one of PAYLOAD_MODES
-
-# Side-specific sample ordering
-REVERSE_PORT_SAMPLES = False
-REVERSE_STARBOARD_SAMPLES = False
-PORT_HEADING_OFFSET_DEG = 0.0    # Additional heading correction per side
+# --- Navigation --------------------------------------------------------------
+POSITION_SMOOTH_WINDOW = 40       # pings; smoothing of the GPS track
+HEADING_SMOOTH_WINDOW = 100       # pings; smoothing of the course used as heading
+MIN_SPEED_MS = 0.3                # pings recorded below this speed are skipped
+MAX_FILL_DISTANCE = 2.0           # metres; larger gaps between pings are left empty
+PORT_HEADING_OFFSET_DEG = 0.0     # rotate a side's look direction (transducer misalignment)
 STARBOARD_HEADING_OFFSET_DEG = 0.0
-# Channel routing
-# Pingverter mis-labels port/star on some RSDs (writes the wrong beam into
-# B002_ss_port_meta.csv / B003_ss_star_meta.csv). When AUTO_DETECT_SIDE_CHANNELS
-# is True, the script picks port/star directly from `port_star_id` in
-# All-Garmin-Sonar-MetaData.csv — negative angle = port, positive = starboard.
-# Manual overrides take precedence if not None.
-AUTO_DETECT_SIDE_CHANNELS = True
-PORT_CHANNEL_OVERRIDE_ID = None          # Force port channel_id (None = auto-detect)
-STAR_CHANNEL_OVERRIDE_ID = None          # Force starboard channel_id (None = auto-detect)
+# Where the transducer sits relative to the recorded GPS position, in metres
+# (+forward / +starboard; a transom transducer is usually negative = behind the GPS).
+# None = measure it from the data by registering lines run in opposite directions
+# (0 is used when the survey has no such overlap). The measured values are printed
+# and saved in mosaic_report.json; type them in here to fix them for your boat.
+TRANSDUCER_OFFSET_FORWARD_M = None
+TRANSDUCER_OFFSET_STARBOARD_M = None
 
-# EGN stabilization
-EGN_SMOOTH_WINDOW = 250       # Smoothing width for beam-pattern estimate
-EGN_GAIN_MIN = 0.45           # Prevent over-darkening
-EGN_GAIN_MAX = 2.20           # Prevent noise amplification
+# --- Radiometry --------------------------------------------------------------
+# Garmin stores log-encoded amplitudes. 4096*ln(10)/20 counts per dB reproduces
+# the speckle statistics of the data; change only if you know better.
+COUNTS_PER_DB = 4096.0 * math.log(10.0) / 20.0
+# Range law left in the data after the unit's own TVG (dB = k*log10(R)).
+RESIDUAL_SPREADING_DB = 10.0
+# Absorption (dB/m, one way). None = Francois-Garrison from the recorded
+# frequency and water temperature and SALINITY_PPT below.
+ABSORPTION_COEFF = None
+SALINITY_PPT = 15.0               # 0 fresh, ~15 brackish/estuary, 35 open sea
+APPLY_ANGULAR_NORMALIZATION = True   # empirical beam-pattern / angular response removal
+FIT_RANGE_RESIDUAL = True            # also fit a smooth residual range curve
+APPLY_DESTRIPE = True                # remove ping-to-ping level stripes
+DESTRIPE_WINDOW = 61                 # pings; anomalies shorter than half of this are stripes
+DESTRIPE_MIN_EXTENT_M = 5.0          # only anomalies wider than this across track are stripes
+FILL_DROPOUTS = True                 # rebuild pings/ranges that lost signal from their neighbours
+DROPOUT_DB = 5.0                     # level loss (dB) at which a sample is half trusted
+# Fish, bubbles or drifting weed passing close to the transducer shadow one or two pings
+# over a stretch of range: thin dark ticks at right angles to the track. They are rebuilt
+# from the neighbouring pings. Set False to keep every shadow (e.g. when looking for
+# posts or pilings, whose shadows look the same).
+FILL_TRANSIENT_SHADOWS = True
+TRANSIENT_DB = 3.5                   # darker than the surrounding pings by at least this
+TRANSIENT_MIN_LENGTH_M = 1.5         # ... over at least this much ground range
+MULTILOOK_FACTOR = 1.0               # along-track speckle averaging (x beam footprint); 0 = off
+ALONG_TRACK_BEAMWIDTH_DEG = None     # None = from file (fallback 1.5 deg)
+APPLY_SPECKLE_FILTER = True          # adaptive (Lee) speckle filter on each side
+SPECKLE_WINDOW_M = 0.35              # across-track size of the speckle filter window
+SPECKLE_WINDOW_PINGS = 3             # along-track size of the speckle filter window
+NADIR_SMOOTH_M = 0.8                 # along-track smoothing of the strip under the boat (m)
+CLIP_DB = (-25.0, 20.0)              # limits of normalised backscatter before averaging
 
-# Ping-to-ping leveling
-APPLY_ROW_BALANCE = False     # Remove ping gain jitter before EGN
+# --- Mosaicking --------------------------------------------------------------
+OVERLAP_SHARPNESS = 3.0           # 1 = plain quality-weighted mean, larger = best geometry wins
+NADIR_WEIGHT_ANGLE_DEG = 35.0     # samples steeper than this are progressively down-weighted
+MOSAIC_SMOOTH_SIGMA_PX = 0.6      # light Gaussian on the final grid (0 = off)
 
+# --- Display stretch ---------------------------------------------------------
+STRETCH_LOW_PCT = 2.0             # dB percentiles mapped to 1..255 (0 = nodata)
+STRETCH_HIGH_PCT = 98.0
+FIXED_STRETCH_LO = None           # set both (dB) to use the same stretch across surveys
+FIXED_STRETCH_HI = None
+TEXTURE_WINDOW_M = 0.75           # texture = std-dev of dB inside this window (metres)
+TEXTURE_PRESMOOTH_PX = 1.5        # speckle suppression before the texture measure
 
-
-
-# === Metadata Generation ===
-def ensure_metadata_exists(rsd_file, meta_dir, force_regenerate=False):
-    """
-    Ensures metadata CSV files exist. If not, generates them using pingverter.
-
-    Args:
-        rsd_file: Path to RSD file
-        meta_dir: Directory where metadata CSVs should be stored
-        force_regenerate: If True, regenerate even if files exist
-
-    Returns:
-        True if metadata is ready, False if generation failed
-    """
-    port_meta = os.path.join(meta_dir, "B002_ss_port_meta.csv")
-    star_meta = os.path.join(meta_dir, "B003_ss_star_meta.csv")
-
-    if not force_regenerate and os.path.exists(port_meta) and os.path.exists(star_meta):
-        print(f"  Metadata files found in {meta_dir}")
-        return True
-
-    print(f"Generating metadata from RSD file...")
-    print(f"  RSD: {rsd_file}")
-    print(f"  Output: {meta_dir}")
-    print("  This may take a few minutes for large files...")
-
-    try:
-        from pingverter import gar2pingmapper
-
-        parent_dir = os.path.dirname(meta_dir)
-        os.makedirs(parent_dir, exist_ok=True)
-
-        sonar_object = gar2pingmapper(rsd_file, parent_dir)
-
-        if os.path.exists(port_meta) and os.path.exists(star_meta):
-            print("  Metadata generation complete!")
-            return True
-        else:
-            print("  ERROR: Metadata files not found after generation")
-            return False
-
-    except KeyError as e:
-        if e.args and e.args[0] == "sample_cnt":
-            print("  pingverter is missing sample_cnt for this file; using local Garmin metadata fallback...")
-            return generate_garmin_metadata_fallback(rsd_file, meta_dir)
-        print(f"  ERROR generating metadata (KeyError): {e!r}")
-        traceback.print_exc()
-        return False
-    except ImportError:
-        print("  ERROR: pingverter library not found")
-        print("  Install with: pip install pingverter")
-        return False
-    except Exception as e:
-        print(f"  ERROR generating metadata: {e!r}")
-        traceback.print_exc()
-        return False
+# --- Integrity ---------------------------------------------------------------
+VERIFY_CRC = True                 # skip sidescan records whose CRC does not match
 
 
-def decode_garmin_varint(value):
-    """
-    Decode Garmin variable-length depth fields.
-    """
-    if value is None or pd.isna(value):
-        return np.nan
-    if isinstance(value, np.void):
-        data = bytes(value)
-    elif isinstance(value, (bytes, bytearray)):
-        data = bytes(value)
-    else:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return np.nan
+# =============================================================================
+# CONSTANTS
+# =============================================================================
 
+RSD_HEADER_MAGIC = 0xD9264B7C
+RSD_RECORD_MAGIC = struct.pack("<I", 0xB7E9DA86)
+RSD_TRAILER_MAGIC = struct.pack("<I", 0xF98EACBC)
+RSD_FIRST_RECORD_OFFSET = 0x5000
+MAP_UNIT_TO_DEG = 360.0 / 4294967296.0
+GARMIN_EPOCH = datetime.datetime(1989, 12, 31, tzinfo=datetime.timezone.utc)
+
+BEAM_NAMES = {1: "traditional", 2: "sidescan port", 3: "sidescan starboard", 4: "down imaging"}
+
+ANGLE_BIN_DEG = 0.25                       # angular-response table resolution
+N_ANGLE_BINS = int(round(90.0 / ANGLE_BIN_DEG))
+RANGE_BIN_M = 0.25                         # range-residual table resolution
+LEVEL_BIN_DB = 0.25                        # histogram resolution for medians
+LEVEL_MIN_DB = -40.0
+N_LEVEL_BINS = 880                         # covers -40 .. +180 dB
+GROUND_BIN_FRACTION = 0.7                  # ground-range bin = this x output resolution
+TILE = 256                                 # accumulator tile size (pixels)
+BLOCK = 512                                # GeoTIFF block size (pixels)
+PROCESS_CHUNK = 1024                       # pings per processing block
+CHUNK_HALO = 32                            # extra pings each side for along-track filters
+
+# antenna-to-transducer offset measurement
+OFFSET_MAX_M = 8.0                # largest along-track |offset| searched for
+OFFSET_MAX_ACROSS_M = 2.0         # largest sideways |offset| searched for
+OFFSET_PIXEL_M = 0.5              # working resolution of the registration
+OFFSET_MAX_PIXELS = 8.0e6         # coarsen the working grid beyond this size
+OFFSET_HEADING_TOL_DEG = 30.0     # lines within this of the survey axis take part
+OFFSET_SMOOTH_M = 0.5             # band-pass of the images that are registered
+OFFSET_HIGHPASS_M = 10.0
+OFFSET_MIN_OVERLAP_M2 = 1500.0
+OFFSET_MIN_CORRELATION = 0.08
+OFFSET_HALF_TOLERANCE_M = 1.0     # along-track agreement required between survey halves
+OFFSET_HALF_TOLERANCE_ACROSS_M = 0.5
+
+_U32 = struct.Struct("<I")
+_I32 = struct.Struct("<i")
+_F32 = struct.Struct("<f")
+
+
+def _progress(iterable, desc, total=None):
+    if tqdm is None:
+        return iterable
+    return tqdm(iterable, desc=desc, total=total, leave=False, mininterval=0.5)
+
+
+# =============================================================================
+# RSD READER
+# =============================================================================
+# Structure (see H. Oppmann, "Garmin Recorded Sonar Data (RSD) File Format"):
+# every structure is "field count, then fields"; each field starts with a
+# VarUInt key = (field_number << 3) | length, where length 7 means "explicit
+# VarUInt length follows". Records are: header struct + CRC, body struct,
+# sonar samples, 12-byte trailer.
+
+def garmin_crc(data):
+    """CRC-32 with an initial remainder of 0 (Garmin's variant)."""
+    return zlib.crc32(data, 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _varuint(buf, pos):
     result = 0
     shift = 0
-    for byte in data:
-        result |= (byte & 0x7F) << shift
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if b < 0x80:
+            return result, pos
         shift += 7
-        if not (byte & 0x80):
-            break
-    return float(result)
+        if shift > 63:
+            raise ValueError("runaway varint")
 
 
-def safe_get_garmin_ping_header(parser, file_handle, offset):
-    """
-    Read one Garmin ping header without requiring every optional field.
-    """
-    ping_body_header = {
-        1: [("SP1_bh", "<u1"), ("channel_id_1", "<u1")],
-        10: [("SP0a", "<u1"), ("bottom_depth", "V2")],
-        11: [("SP0b", "<u1"), ("bottom_depth", "V3")],
-        13: [("SP0d", "<u1"), ("unknown_sp0d", "V5")],
-        18: [("SP12", "<u1"), ("drawn_bottom_depth", "V2")],
-        19: [("SP13", "<u1"), ("drawn_bottom_depth", "V3")],
-        21: [("SP15", "<u1"), ("unknown_sp15", "V5")],
-        25: [("SP19", "<u1"), ("first_sample_depth", "<u1")],
-        35: [("SP23", "<u1"), ("last_sample_depth", "V3")],
-        41: [("SP29", "<u1"), ("gain", "<u1")],
-        49: [("SP31", "<u1"), ("sample_status", "<u1")],
-        60: [("SP3c", "<u1"), ("sample_cnt", "<u4")],
-        65: [("SP41", "<u1"), ("shade_avail", "<u1")],
-        76: [("SP4c", "<u1"), ("scposn_lat", "<u4")],
-        84: [("SP54", "<u1"), ("scposn_lon", "<u4")],
-        92: [("SP5c", "<u1"), ("water_temp", "<f4")],
-        97: [("SP61", "<u1"), ("beam", "<u1")],
-    }
-    beam_info = {
-        1: [("SP1_bi", "<u1"), ("port_star_beam_angle", "<u1")],
-        9: [("SP9", "<u1"), ("fore_aft_beam_angle", "<u1")],
-        17: [("SP11", "<u1"), ("port_star_elem_angle", "<u1")],
-        25: [("SP19_bi", "<u1"), ("fore_aft_elem_angle", "<u1")],
-        47: [
-            ("SP2f", "<u1"), ("su2_len", "<u1"), ("su2_fcnt", "<u1"),
-            ("su2_f0", "<u1"), ("port_star_id", "<f4"),
-            ("su2_f1", "<u1"), ("su2_f1_unkown", "<f4"),
-        ],
-        55: [
-            ("SP37", "<u1"), ("su3_len", "<u1"), ("su3_fcnt", "<u1"),
-            ("su3_f0", "<u1"), ("su3_f0_unknown", "<u1"),
-            ("su3_f1", "<u1"), ("su3_f1_unkown", "<f4"),
-            ("su3_f2", "<u1"), ("su3_f2_unkown", "<f4"),
-            ("su3_f3", "<u1"), ("su3_f3_unkown", "<f4"),
-            ("su3_f4", "<u1"), ("su3_f4_unkown", "<f4"),
-            ("su3_f5", "<u1"), ("su3_f5_unkown", "<f4"),
-            ("su3_f6", "<u1"), ("su3_f6_unkown", "<f4"),
-        ],
-        115: [("SP73", "<u1"), ("interrogation_id", "<u2"), ("son_byte_len", "<u1")],
-    }
-
-    file_handle.seek(offset)
-    header_buffer = file_handle.read(parser.pingHeaderLen)
-    if len(header_buffer) < parser.pingHeaderLen:
-        return None, parser.file_len
-
-    header = np.frombuffer(header_buffer, dtype=np.dtype(parser.son_header_struct))
-    out_dict = {name: header[name][0].item() for name in header.dtype.fields}
-
-    if out_dict.get("state") != 2:
-        return None, offset + parser.pingHeaderLenFirst
-
-    record_body_count = parser._fread_dat(file_handle, 1, "B")[0]
-    out_dict["record_body_fcnt"] = record_body_count
-
-    field_count = min(record_body_count, 13)
-    has_beam_info = record_body_count > 13
-
-    for _ in range(field_count):
-        field_id = parser._fread_dat(file_handle, 1, "B")[0]
-        field_struct = ping_body_header.get(field_id)
-        if field_struct is None:
-            continue
-
-        out_dict[field_struct[0][0]] = field_id
-        dtype = np.dtype(field_struct[1:])
-        field_buffer = file_handle.read(dtype.itemsize)
-        if len(field_buffer) < dtype.itemsize:
-            return None, parser.file_len
-
-        field_values = np.frombuffer(field_buffer, dtype=dtype)
-        for name in field_values.dtype.fields:
-            out_dict[name] = field_values[name][0].item()
-
-    if has_beam_info:
-        parser._fread_dat(file_handle, 1, "B")
-        parser._fread_dat(file_handle, 1, "B")
-        beam_field_count = parser._fread_dat(file_handle, 1, "B")[0]
-
-        for _ in range(beam_field_count):
-            field_id = parser._fread_dat(file_handle, 1, "B")[0]
-            field_struct = beam_info.get(field_id)
-            if field_struct is None:
-                continue
-
-            out_dict[field_struct[0][0]] = field_id
-            dtype = np.dtype(field_struct[1:])
-            field_buffer = file_handle.read(dtype.itemsize)
-            if len(field_buffer) < dtype.itemsize:
-                return None, parser.file_len
-
-            field_values = np.frombuffer(field_buffer, dtype=dtype)
-            for name in field_values.dtype.fields:
-                out_dict[name] = field_values[name][0].item()
-
-    out_dict["index"] = offset
-    data_size = int(out_dict.get("data_size", 0))
-    next_ping = offset + parser.pingHeaderLen + data_size + 12
-    return out_dict, next_ping
+def _walk_struct(buf, pos, end):
+    """Return ({field_number: (start, length)}, position after the structure)."""
+    count, pos = _varuint(buf, pos)
+    out = {}
+    for _ in range(count):
+        if pos >= end:
+            raise IndexError("structure runs past buffer")
+        key, pos = _varuint(buf, pos)
+        length = key & 7
+        if length == 7:
+            length, pos = _varuint(buf, pos)
+        out[key >> 3] = (pos, length)
+        pos += length
+    if pos > end:
+        raise IndexError("structure runs past buffer")
+    return out, pos
 
 
-def add_navigation_fields(meta_df, recording_start_seconds):
-    """
-    Convert Garmin header fields into the PINGMapper-style columns used below.
-    """
-    feet_to_m = 3.2808399
-
-    for src, dst in (("bottom_depth", "inst_dep_m"), ("drawn_bottom_depth", "keel_depth_m"),
-                     ("last_sample_depth", "max_range")):
-        if src in meta_df.columns:
-            meta_df[dst] = meta_df[src].apply(decode_garmin_varint) / 1000.0 / feet_to_m
-
-    if "first_sample_depth" in meta_df.columns:
-        meta_df["min_range"] = pd.to_numeric(meta_df["first_sample_depth"], errors="coerce") / feet_to_m
-    else:
-        meta_df["min_range"] = 0.0
-
-    if "sample_cnt" in meta_df.columns:
-        sample_counts = pd.to_numeric(meta_df["sample_cnt"], errors="coerce")
-    else:
-        sample_counts = pd.Series(np.nan, index=meta_df.index)
-    meta_df["ping_cnt"] = sample_counts.fillna(FALLBACK_SAMPLE_COUNT).astype(int)
-
-    if "water_temp" in meta_df.columns:
-        meta_df["tempC"] = meta_df["water_temp"]
-
-    meta_df["time_s"] = pd.to_numeric(meta_df.get("recording_time_ms"), errors="coerce") / 1000.0
-    meta_df["unix_time"] = recording_start_seconds + meta_df["time_s"]
-
-    meta_df["lat"] = pd.to_numeric(meta_df.get("scposn_lat"), errors="coerce") * 360.0 / (1 << 32)
-    meta_df["lon"] = pd.to_numeric(meta_df.get("scposn_lon"), errors="coerce") * 360.0 / (1 << 32)
-    meta_df["lat"] = np.where(meta_df["lat"] > 180.0, meta_df["lat"] - 360.0, meta_df["lat"])
-    meta_df["lon"] = np.where(meta_df["lon"] > 180.0, meta_df["lon"] - 360.0, meta_df["lon"])
-
-    valid_nav = (
-        np.isfinite(meta_df["lon"])
-        & np.isfinite(meta_df["lat"])
-        & meta_df["lon"].between(-180.0, 180.0)
-        & meta_df["lat"].between(-90.0, 90.0)
-        & ((meta_df["lon"] != 0.0) | (meta_df["lat"] != 0.0))
-    )
-    meta_df = meta_df.loc[valid_nav].copy()
-    if meta_df.empty:
-        return meta_df
-
-    epsg = determine_utm_epsg(meta_df["lat"].to_numpy(dtype=float), meta_df["lon"].to_numpy(dtype=float))
-    transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-    easting, northing = transformer.transform(
-        meta_df["lon"].to_numpy(dtype=float),
-        meta_df["lat"].to_numpy(dtype=float),
-    )
-    meta_df["e"] = easting
-    meta_df["n"] = northing
-    meta_df["utm_zone"] = epsg % 100
-
-    meta_df = meta_df.sort_values("index").reset_index(drop=True)
-    dx = np.diff(meta_df["e"].to_numpy(dtype=float), append=np.nan)
-    dy = np.diff(meta_df["n"].to_numpy(dtype=float), append=np.nan)
-    heading = (np.degrees(np.arctan2(dx, dy)) + 360.0) % 360.0
-    if len(heading) > 1:
-        heading[-1] = heading[-2]
-    meta_df["instr_heading"] = pd.Series(heading).replace(0, np.nan).interpolate().bfill().ffill().fillna(0.0).round(1)
-
-    dt = np.diff(meta_df["time_s"].to_numpy(dtype=float), prepend=np.nan)
-    dist = np.sqrt(
-        np.diff(meta_df["e"].to_numpy(dtype=float), prepend=np.nan) ** 2
-        + np.diff(meta_df["n"].to_numpy(dtype=float), prepend=np.nan) ** 2
-    )
-    speed = np.divide(dist, dt, out=np.full_like(dist, np.nan), where=dt > 0)
-    meta_df["speed_ms"] = pd.Series(speed).interpolate().bfill().ffill().fillna(0.0).round(1)
-    meta_df["dist"] = np.nan_to_num(dist, nan=0.0)
-    meta_df["trk_dist"] = np.cumsum(meta_df["dist"])
-    meta_df["transect"] = 0
-
-    valid_sample_counts = meta_df["ping_cnt"].where(meta_df["ping_cnt"] > 0, FALLBACK_SAMPLE_COUNT)
-    meta_df["pixM"] = (meta_df["max_range"] - meta_df["min_range"]) / valid_sample_counts
-
-    estimated_offset = meta_df["data_size"] - (meta_df["ping_cnt"] * 2) + 37
-    meta_df["son_offset"] = estimated_offset.where(estimated_offset > 0, np.nan)
-    meta_df["record_num"] = np.arange(len(meta_df))
-
-    return meta_df
+def _uint_le(buf, span):
+    start, length = span
+    return int.from_bytes(buf[start:start + length], "little")
 
 
-def write_fallback_beam_csvs(meta_df, meta_dir):
-    """
-    Write the same beam metadata CSV names normally produced by pingverter.
-    """
-    beam_set = {}
-    port_channel = star_channel = None
-    if "port_star_id" in meta_df.columns:
-        port_channel, star_channel = detect_side_channels(meta_df)
+def read_rsd_header(mm):
+    """Decode the file header: unit information and per-channel frequency."""
+    info = {"channels": {}, "header_crc_ok": None}
+    head = mm[:min(len(mm), RSD_FIRST_RECORD_OFFSET)]
+    fields, end = _walk_struct(head, 0, len(head))
+    if 0 not in fields or _uint_le(head, fields[0]) != RSD_HEADER_MAGIC:
+        raise ValueError("not a Garmin RSD file (header magic number missing)")
+    if end + 4 <= len(head):
+        info["header_crc_ok"] = garmin_crc(head[:end]) == _U32.unpack_from(head, end)[0]
+    info["format_version"] = _uint_le(head, fields[1]) if 1 in fields else None
+    info["channel_count"] = _uint_le(head, fields[2]) if 2 in fields else None
+    if 5 in fields:
+        s, ln = fields[5]
+        fi, _ = _walk_struct(head, s, s + ln)
+        info["unit_software_version"] = _uint_le(head, fi[0]) if 0 in fi else None
+        info["unit_id"] = _uint_le(head, fi[1]) if 1 in fi else None
+        info["unit_product_number"] = _uint_le(head, fi[2]) if 2 in fi else None
+        if 3 in fi:
+            secs = _uint_le(head, fi[3])
+            info["recording_gdate"] = secs
+            info["recorded_utc"] = GARMIN_EPOCH + datetime.timedelta(seconds=secs)
+    if 6 in fields:
+        try:
+            s, ln = fields[6]
+            count, p = _varuint(head, s)
+            for _ in range(count):
+                cf, p_next = _walk_struct(head, p, s + ln)
+                chan = {}
+                cid = None
+                if 0 in cf:                       # data_info: varray of DataInfo
+                    a, _l = cf[0]
+                    n_el, q = _varuint(head, a)
+                    if n_el:
+                        _el_len, q = _varuint(head, q)
+                        cid, _ = _varuint(head, q)
+                if 1 in cf:
+                    chan["first_chunk_offset"] = _uint_le(head, cf[1])
+                if 2 in cf:                       # prop_chan_info: varray of DpsChannelInformation
+                    a, _l = cf[2]
+                    n_el, q = _varuint(head, a)
+                    if n_el:
+                        el_len, q = _varuint(head, q)
+                        dps, _ = _walk_struct(head, q, q + el_len)
+                        if 0 in dps:
+                            chan["transducer_port"] = _varuint(head, dps[0][0])[0]
+                        if 1 in dps:
+                            fs, fl = dps[1]
+                            tf, _ = _walk_struct(head, fs, fs + fl)
+                            if 0 in tf:
+                                chan["freq_mode"] = _varuint(head, tf[0][0])[0]
+                            if 1 in tf:
+                                chan["start_freq_hz"] = _varuint(head, tf[1][0])[0]
+                            if 2 in tf:
+                                chan["end_freq_hz"] = _varuint(head, tf[2][0])[0]
+                        if 3 in dps:
+                            gs, gl = dps[3]
+                            n_gain, g0 = _varuint(head, gs)
+                            if n_gain and (gs + gl - g0) >= 4 * n_gain:
+                                chan["gain_table"] = np.frombuffer(
+                                    head, dtype="<i4", count=n_gain, offset=g0).copy()
+                if cid is not None:
+                    info["channels"][cid] = chan
+                p = p_next
+        except (IndexError, ValueError, struct.error) as exc:
+            print(f"  WARNING: could not fully decode channel information ({exc})")
+    return info
 
-    channel_ids = sorted(pd.to_numeric(meta_df["channel_id"], errors="coerce").dropna().astype(int).unique())
-    if len(channel_ids) >= 4:
-        beam_set[channel_ids[0]] = ("ds_hifreq", 1)
-        beam_set[channel_ids[1]] = ("ds_vhifreq", 4)
-        beam_set[channel_ids[2]] = ("ss_port", 2)
-        beam_set[channel_ids[3]] = ("ss_star", 3)
-    elif len(channel_ids) == 2:
-        beam_set[channel_ids[0]] = ("ds_hifreq", 1)
-        beam_set[channel_ids[1]] = ("ds_vhifreq", 4)
-    elif len(channel_ids) == 1:
-        beam_set[channel_ids[0]] = ("ds_hifreq", 1)
 
-    if port_channel is not None:
-        beam_set[int(port_channel)] = ("ss_port", 2)
-    if star_channel is not None:
-        beam_set[int(star_channel)] = ("ss_star", 3)
-
-    required_sides = {"ss_port", "ss_star"}
-    if not required_sides.issubset({name for name, _ in beam_set.values()}):
-        print(f"  ERROR: Could not identify both sidescan channels from channels: {channel_ids}")
-        return False
-
-    drop_prefixes = ("SP", "fp", "su")
-    for channel_id, group in meta_df.groupby("channel_id"):
-        mapped = beam_set.get(int(channel_id))
-        if mapped is None:
-            continue
-
-        beam_name, beam_num = mapped
-        group = group.copy().reset_index(drop=True)
-        group["beam"] = beam_num
-        group["chunk_id"] = (group.index // 500).astype(int)
-
-        cols_to_drop = [col for col in group.columns if col == "magic_number" or col.startswith(drop_prefixes)]
-        group = group.drop(columns=cols_to_drop, errors="ignore")
-        out_csv = os.path.join(meta_dir, f"B00{beam_num}_{beam_name}_meta.csv")
-        group.to_csv(out_csv, index=False)
-
-    return True
-
-
-def generate_garmin_metadata_fallback(rsd_file, meta_dir):
-    """
-    Build Garmin metadata locally when pingverter aborts on missing sample_cnt.
-    """
+def _parse_beam_info(raw):
+    """BeamInfo -> (signed across-track pointing angle, across beamwidth, along beamwidth)."""
+    side_angle = across = along = float("nan")
     try:
-        from pingverter.garmin_class import gar
-    except ImportError:
-        print("  ERROR: pingverter library not found")
-        return False
-
-    os.makedirs(meta_dir, exist_ok=True)
-    all_meta_path = os.path.join(meta_dir, "All-Garmin-Sonar-MetaData.csv")
-
-    try:
-        parser = gar(inFile=str(rsd_file), nchunk=500, exportUnknown=False)
-        parser.metaDir = meta_dir
-        parser._getFileLen()
-        parser._parseFileHeader()
-        parser.son_struct, parser.son_header_struct, parser.record_body_header_len = parser._getPingHeaderStruct()
-
-        rows = []
-        offset = parser.headBytes
-        with open(rsd_file, "rb") as handle:
-            while offset < parser.file_len:
-                row, next_offset = safe_get_garmin_ping_header(parser, handle, offset)
-                if next_offset <= offset:
-                    break
-                offset = next_offset
-                if row:
-                    rows.append(row)
-
-        if not rows:
-            print("  ERROR: Local fallback found no Garmin ping headers")
-            return False
-
-        recording_start = float(parser.file_header.get("date_time_of_recording", 0))
-        meta_df = pd.DataFrame.from_dict(rows)
-        meta_df = add_navigation_fields(meta_df, recording_start)
-        if meta_df.empty:
-            print("  ERROR: Local fallback found no valid navigation rows")
-            return False
-
-        meta_df.to_csv(all_meta_path, index=False)
-        if write_fallback_beam_csvs(meta_df, meta_dir):
-            print("  Local metadata fallback complete!")
-            return True
-        return False
-    except Exception as e:
-        print(f"  ERROR in local Garmin metadata fallback: {e}")
-        return False
+        bi, _ = _walk_struct(raw, 0, len(raw))
+        if 5 in bi:
+            s, ln = bi[5]
+            sub, _ = _walk_struct(raw, s, s + ln)
+            if 0 in sub and sub[0][1] == 4:
+                side_angle = _F32.unpack_from(raw, sub[0][0])[0]
+        if 6 in bi:
+            s, ln = bi[6]
+            sub, _ = _walk_struct(raw, s, s + ln)
+            if 1 in sub and sub[1][1] == 4:
+                across = _F32.unpack_from(raw, sub[1][0])[0]
+            if 2 in sub and sub[2][1] == 4:
+                along = _F32.unpack_from(raw, sub[2][0])[0]
+    except (IndexError, ValueError, struct.error):
+        pass
+    return side_angle, across, along
 
 
-# === Processing Functions ===
-
-def apply_tvg_correction(intensities, slant_ranges_m, tvg_db=30.0, absorption=0.05):
-    """
-    Apply Time Varied Gain in dB space.
-
-    TVG(dB) = tvg_db * log10(R) + 2 * absorption * R
-
-    The first term compensates for geometric spreading loss.
-    The second term compensates for frequency-dependent absorption.
-    Returns float32 to preserve dynamic range.
-    """
-    n = len(intensities)
-    if n == 0:
-        return intensities.astype(np.float32)
-
-    safe_ranges = np.maximum(slant_ranges_m, 0.1)
-
-    spreading = tvg_db * np.log10(safe_ranges)
-    absorption_loss = 2.0 * absorption * safe_ranges
-    tvg_total_db = spreading + absorption_loss
-
-    # Convert dB gain to linear multiplier and apply
-    gain_linear = np.power(10.0, tvg_total_db / 20.0)
-    corrected = intensities.astype(np.float32) * gain_linear
-
-    return corrected
-
-
-def slant_range_correction(intensities, altitude_m, max_range_m, res_m, nadir_mask_bins=5):
-    """
-    Converts slant range (time) to ground range (distance).
-    Removes water column and corrects geometric distortion.
-    Uses binned averaging (anti-aliasing) instead of naive linear interpolation
-    to prevent "static TV" noise when heavily downsampling acoustic samples to grid cells.
-    Returns float32.
-    """
-    n_samples = len(intensities)
-    if n_samples == 0:
-        return np.array([], dtype=np.float32)
-
-    slant_ranges = np.linspace(0, max_range_m, n_samples)
-
-    # Mask blind zone (slant range < altitude = inside water column)
-    valid_mask = slant_ranges >= altitude_m
-    if not np.any(valid_mask):
-        return np.array([], dtype=np.float32)
-
-    # Ground range: Rg = sqrt(Rs^2 - H^2)
-    sr_valid = slant_ranges[valid_mask]
-    ground_ranges = np.sqrt(sr_valid ** 2 - altitude_m ** 2)
-    valid_intensities = intensities[valid_mask]
-
-    if len(ground_ranges) < 2:
-        return np.array([], dtype=np.float32)
-
-    max_bin = int(max_range_m / res_m)
-    if max_bin == 0:
-        return np.zeros(1, dtype=np.float32)
-
-    # Map each valid ground range to its grid bin
-    bins = (ground_ranges / res_m).astype(np.int32)
-    
-    valid_bins = bins[bins < max_bin]
-    valid_vals = valid_intensities[bins < max_bin]
-
-    if len(valid_bins) == 0:
-        return np.zeros(max_bin, dtype=np.float32)
-
-    # Fast averaging of all acoustic samples that fall within pixel width
-    counts = np.bincount(valid_bins, minlength=max_bin)[:max_bin]
-    sums = np.bincount(valid_bins, weights=valid_vals, minlength=max_bin)[:max_bin]
-
-    corrected_line = np.zeros(max_bin, dtype=np.float32)
-    mask = counts > 0
-    corrected_line[mask] = sums[mask] / counts[mask]
-
-    # Fill empty bins using linear interpolation from neighbors
-    empty = ~mask
-    if np.any(empty) and np.any(mask):
-        valid_indices = np.flatnonzero(mask)
-        empty_indices = np.flatnonzero(empty)
-        # only interpolate within the min-max valid range
-        min_idx, max_idx = valid_indices[0], valid_indices[-1]
-        empty_to_fill = empty_indices[(empty_indices > min_idx) & (empty_indices < max_idx)]
-        if len(empty_to_fill) > 0:
-            corrected_line[empty_to_fill] = np.interp(
-                empty_to_fill, valid_indices, corrected_line[valid_indices]
-            )
-
-    # Mask nadir zone (first few bins are geometrically unstable)
-    dynamic_nadir = int((max(0.0, altitude_m) * NADIR_ALTITUDE_FACTOR) / max(res_m, 1e-6))
-    effective_nadir_bins = max(nadir_mask_bins, dynamic_nadir)
-    if effective_nadir_bins > 0 and len(corrected_line) > effective_nadir_bins:
-        corrected_line[:effective_nadir_bins] = 0
-
-    return corrected_line
-
-
-def compute_egn_curve(waterfall):
-    """
-    Calculates Empirical Gain Normalization (EGN) curve.
-    Uses column-wise mean of non-zero pixels, double-smoothed
-    with a wide kernel to isolate the low-frequency beam pattern.
-    """
-    egn_curve = np.zeros(waterfall.shape[1], dtype=np.float64)
-    for c in range(waterfall.shape[1]):
-        col = waterfall[:, c]
-        valid = col[col > 0]
-        if len(valid) == 0:
+def scan_rsd_records(mm):
+    """Walk every record and return a dict of per-record numpy arrays."""
+    size = len(mm)
+    names = ("off", "state", "chan", "seq", "tms", "dsize", "body_off", "son_off", "son_len",
+             "depth_u", "drawn_u", "first_u", "last_u", "gain", "status", "n_samples", "shade",
+             "lat_i", "lon_i", "has_pos", "temp", "beam", "iid", "side_angle", "bw_across",
+             "bw_along", "data_crc")
+    cols = {k: [] for k in names}
+    beam_cache = {}
+    n_resync = 0
+    pos = RSD_FIRST_RECORD_OFFSET
+    if mm[pos + 2:pos + 6] != RSD_RECORD_MAGIC:
+        first = mm.find(RSD_RECORD_MAGIC)
+        if first < 2:
+            raise ValueError("no sonar records found in file")
+        pos = first - 2
+    nan = float("nan")
+    pbar = tqdm(total=size, desc="  Scanning records", unit="B", unit_scale=True,
+                leave=False, mininterval=0.5) if tqdm is not None else None
+    last_report = pos
+    while pos + 20 <= size:
+        head = mm[pos:pos + 512]
+        ok = head[2:6] == RSD_RECORD_MAGIC
+        if ok:
+            try:
+                hdr, p = _walk_struct(head, 0, len(head))
+                hlen = p + 4
+                st, _ = _walk_struct(head, hdr[1][0], hdr[1][0] + hdr[1][1])
+                state = _varuint(head, st[0][0])[0]
+                hchan = -1
+                if 1 in st:
+                    n_el, q = _varuint(head, st[1][0])
+                    if n_el:
+                        _el_len, q = _varuint(head, q)
+                        hchan = _varuint(head, q)[0]
+                seq = _uint_le(head, hdr[2])
+                data_crc = _uint_le(head, hdr[3])
+                dsize = _uint_le(head, hdr[4])
+                tms = _uint_le(head, hdr[5])
+                bend = pos + hlen + dsize
+                if bend + 12 > size or mm[bend:bend + 4] != RSD_TRAILER_MAGIC:
+                    ok = False
+            except (IndexError, KeyError, ValueError, struct.error):
+                ok = False
+        if not ok:
+            nxt = mm.find(RSD_RECORD_MAGIC, pos + 3)
+            if nxt < 0:
+                break
+            pos = nxt - 2
+            n_resync += 1
             continue
-        # Use median instead of mean to avoid outlier-driven beam estimates.
-        egn_curve[c] = np.median(valid)
 
-    # Fill holes in curve, then smooth heavily to retain only low-frequency beam shape.
-    valid_idx = np.flatnonzero(egn_curve > 0)
-    if len(valid_idx) < 2:
-        return np.where(egn_curve > 0, egn_curve, 1.0)
-    missing_idx = np.flatnonzero(egn_curve <= 0)
-    if len(missing_idx) > 0:
-        egn_curve[missing_idx] = np.interp(missing_idx, valid_idx, egn_curve[valid_idx])
+        chan = hchan
+        depth_u = drawn_u = first_u = last_u = -1
+        gain = status = n_samples = shade = beam = -1
+        lat_i = lon_i = 0
+        has_pos = False
+        temp = side_angle = bw_across = bw_along = nan
+        iid = -1
+        son_off = son_len = 0
+        if state == 2 and dsize > 0:
+            if hlen + dsize > len(head) and len(head) < hlen + min(dsize, 4096):
+                head = mm[pos:pos + hlen + min(dsize, 4096)]
+            try:
+                body, bp = _walk_struct(head, hlen, min(len(head), hlen + dsize))
+            except (IndexError, ValueError):
+                head = mm[pos:pos + hlen + dsize]
+                try:
+                    body, bp = _walk_struct(head, hlen, len(head))
+                except (IndexError, ValueError):
+                    body, bp = {}, hlen
+            son_off = bp
+            son_len = hlen + dsize - bp
+            for fn, (s, ln) in body.items():
+                if fn == 0:
+                    chan = _varuint(head, s)[0]
+                elif fn == 1:
+                    depth_u = _varuint(head, s)[0]
+                elif fn == 2:
+                    drawn_u = _varuint(head, s)[0]
+                elif fn == 3:
+                    first_u = _varuint(head, s)[0]
+                elif fn == 4:
+                    last_u = _varuint(head, s)[0]
+                elif fn == 5:
+                    gain = head[s]
+                elif fn == 6:
+                    status = _varuint(head, s)[0]
+                elif fn == 7:
+                    n_samples = int.from_bytes(head[s:s + ln], "little")
+                elif fn == 8:
+                    shade = head[s]
+                elif fn == 9 and ln == 4:
+                    lat_i = _I32.unpack_from(head, s)[0]
+                    has_pos = True
+                elif fn == 10 and ln == 4:
+                    lon_i = _I32.unpack_from(head, s)[0]
+                elif fn == 11 and ln == 4:
+                    temp = _F32.unpack_from(head, s)[0]
+                elif fn == 12:
+                    beam = _varuint(head, s)[0]
+                elif fn == 13:
+                    raw = head[s:s + ln]
+                    parsed = beam_cache.get(raw)
+                    if parsed is None:
+                        parsed = _parse_beam_info(raw)
+                        beam_cache[raw] = parsed
+                    side_angle, bw_across, bw_along = parsed
+                elif fn == 14:
+                    iid = _varuint(head, s)[0]
 
-    kernel_size = min(EGN_SMOOTH_WINDOW, len(egn_curve) // 2)
-    if kernel_size > 1:
-        kernel = np.ones(kernel_size, dtype=np.float64) / float(kernel_size)
-        smoothed = np.convolve(egn_curve, kernel, mode='same')
-        egn_curve = np.convolve(smoothed, kernel, mode='same')
+        cols["off"].append(pos)
+        cols["state"].append(state)
+        cols["chan"].append(chan)
+        cols["seq"].append(seq)
+        cols["tms"].append(tms)
+        cols["dsize"].append(dsize)
+        cols["body_off"].append(hlen)
+        cols["son_off"].append(son_off)
+        cols["son_len"].append(son_len)
+        cols["depth_u"].append(depth_u)
+        cols["drawn_u"].append(drawn_u)
+        cols["first_u"].append(first_u)
+        cols["last_u"].append(last_u)
+        cols["gain"].append(gain)
+        cols["status"].append(status)
+        cols["n_samples"].append(n_samples)
+        cols["shade"].append(shade)
+        cols["lat_i"].append(lat_i)
+        cols["lon_i"].append(lon_i)
+        cols["has_pos"].append(has_pos)
+        cols["temp"].append(temp)
+        cols["beam"].append(beam)
+        cols["iid"].append(iid)
+        cols["side_angle"].append(side_angle)
+        cols["bw_across"].append(bw_across)
+        cols["bw_along"].append(bw_along)
+        cols["data_crc"].append(data_crc)
 
-    return np.where(egn_curve > 1e-6, egn_curve, 1.0)
+        pos = bend + 12
+        if pbar is not None and pos - last_report > (8 << 20):
+            pbar.update(pos - last_report)
+            last_report = pos
+    if pbar is not None:
+        pbar.close()
+
+    dtypes = {"off": np.int64, "tms": np.int64, "iid": np.int64, "depth_u": np.int64,
+              "drawn_u": np.int64, "first_u": np.int64, "last_u": np.int64,
+              "data_crc": np.int64, "lat_i": np.int64, "lon_i": np.int64,
+              "temp": np.float32, "side_angle": np.float32, "bw_across": np.float32,
+              "bw_along": np.float32, "has_pos": bool}
+    rec = {k: np.asarray(v, dtype=dtypes.get(k, np.int32)) for k, v in cols.items()}
+    rec["n_resync"] = n_resync
+    return rec
 
 
-def apply_egn(waterfall, egn_curve):
+def decode_depths(rec):
+    """Convert the VarInt depth fields to metres.
+
+    The fields are zig-zag encoded millimetres. Zig-zag encodings of
+    non-negative numbers are always even, so the parity of the raw values
+    tells us (per file, not per value) whether zig-zag is in use.
     """
-    Applies the inverse beam pattern for even illumination.
-    Returns float32 (no uint8 clipping to preserve dynamic range).
-    """
-    global_mean = np.median(egn_curve[egn_curve > 0])
-    safe_curve = np.where(egn_curve < 1e-6, 1e-6, egn_curve)
-    gain_factors = global_mean / safe_curve
-    gain_factors = np.clip(gain_factors, EGN_GAIN_MIN, EGN_GAIN_MAX)
-    return (waterfall * gain_factors).astype(np.float32)
-
-
-def lee_despeckle(image, window_size=7):
-    """
-    Adaptive Lee filter for speckle suppression while preserving edges.
-    """
-    img = image.astype(np.float32)
-    mean_local = uniform_filter(img, size=window_size)
-    mean_sq_local = uniform_filter(img * img, size=window_size)
-    var_local = np.clip(mean_sq_local - mean_local * mean_local, 0.0, None)
-
-    positive_var = var_local[var_local > 0]
-    if len(positive_var) == 0:
-        return img
-    noise_var = np.percentile(positive_var, 15)
-
-    weight = var_local / (var_local + noise_var + 1e-6)
-    filtered = mean_local + weight * (img - mean_local)
-    return filtered.astype(np.float32)
-
-
-def log_compress(data, scale=6.0):
-    """
-    Log compression to tame bright outliers and reveal seabed structure.
-    """
-    out = data.astype(np.float32).copy()
-    valid = out > 0
-    if not np.any(valid):
-        return out
-    v = out[valid]
-    p99 = np.percentile(v, 99.5)
-    if p99 <= 0:
-        return out
-    x = np.clip(v / p99, 0.0, None)
-    out[valid] = np.log1p(scale * x) / np.log1p(scale)
+    ping = rec["state"] == 2
+    raw = np.concatenate([rec[k][ping] for k in ("depth_u", "last_u")])
+    raw = raw[(raw > 0) & (raw < 2**31 - 2)]
+    odd_fraction = float(np.mean(raw & 1)) if raw.size else 0.0
+    zigzag = odd_fraction < 0.05
+    out = {}
+    for key, name in (("depth_u", "depth_m"), ("drawn_u", "drawn_m"),
+                      ("first_u", "first_m"), ("last_u", "last_m")):
+        u = rec[key]
+        v = np.where(u & 1, -((u + 1) >> 1), u >> 1) if zigzag else u.copy()
+        m = v.astype(np.float64) / 1000.0
+        m[(u < 0) | (np.abs(v) >= 2**30)] = np.nan     # missing field or "no value" sentinel
+        out[name] = m
+    out["zigzag"] = zigzag
+    out["odd_fraction"] = odd_fraction
     return out
 
 
-def balance_ping_levels(waterfall):
-    """
-    Remove row-wise gain jitter using robust per-row medians.
-    """
-    w = waterfall.astype(np.float32).copy()
-    row_medians = np.zeros(w.shape[0], dtype=np.float32)
-    for i in range(w.shape[0]):
-        row = w[i]
-        valid = row[row > 0]
-        if len(valid) > 0:
-            row_medians[i] = np.median(valid)
-
-    valid_medians = row_medians[row_medians > 0]
-    if len(valid_medians) == 0:
-        return w
-    target = np.median(valid_medians)
-
-    for i in range(w.shape[0]):
-        med = row_medians[i]
-        if med <= 0:
-            continue
-        # Clamp prevents dim/noisy rows from being amplified unbounded,
-        # which otherwise inject bright streaks that EGN can't undo.
-        scale = np.clip(target / med, 0.5, 2.0)
-        valid = w[i] > 0
-        w[i, valid] *= scale
-
-    return w
-
-
-def match_side_levels(port_data, star_data):
-    """
-    Rescale port and starboard waterfalls so their non-zero medians match.
-    Removes the along-track seam created by per-side independent EGN.
-    """
-    if port_data is None or star_data is None:
-        return port_data, star_data
-
-    port_valid = port_data[port_data > 0]
-    star_valid = star_data[star_data > 0]
-    if len(port_valid) == 0 or len(star_valid) == 0:
-        return port_data, star_data
-
-    port_med = float(np.median(port_valid))
-    star_med = float(np.median(star_valid))
-    if port_med <= 0 or star_med <= 0:
-        return port_data, star_data
-
-    target = 0.5 * (port_med + star_med)
-    port_scale = np.clip(target / port_med, 0.5, 2.0)
-    star_scale = np.clip(target / star_med, 0.5, 2.0)
-
-    print(f"  Side level match: port x{port_scale:.3f}, star x{star_scale:.3f}")
-    return (port_data.astype(np.float32) * port_scale,
-            star_data.astype(np.float32) * star_scale)
-
-
-def calculate_texture(image, window_size=15):
-    """
-    Computes local standard deviation as a texture proxy.
-    High values = rough/hard texture (reef, shell, rock)
-    Low values = smooth texture (sand, mud, silt)
-
-    Uses the identity: std = sqrt(E[x^2] - E[x]^2) with uniform_filter,
-    which is ~100x faster than generic_filter with np.std.
-    """
-    print("  Computing texture analysis...")
-    img = image.astype(np.float64)
-    mean = uniform_filter(img, size=window_size)
-    mean_sq = uniform_filter(img ** 2, size=window_size)
-    variance = np.clip(mean_sq - mean ** 2, 0, None)
-    return np.sqrt(variance).astype(np.float32)
-
-
-def circular_lerp(a_deg, b_deg, t):
-    """Linearly interpolate between two angles (degrees) along the shortest arc."""
-    diff = ((b_deg - a_deg + 180) % 360) - 180
-    return (a_deg + t * diff) % 360
-
-
-def smooth_and_filter_nav(nav_data, waterfall_rows, transformer=None):
-    """
-    Compute COG headings from projected (UTM) coordinates and smooth them.
-    The instrument heading from the Garmin is too noisy for scan line painting,
-    so we derive heading entirely from GPS track using a wide step.
-    """
-    if len(nav_data) < 10:
-        return nav_data, waterfall_rows
-
-    x_vals = np.array([n[0] for n in nav_data])
-    y_vals = np.array([n[1] for n in nav_data])
-
-    # Project to UTM for accurate distance/bearing computation
-    if transformer is not None:
-        px, py = transformer.transform(x_vals, y_vals)
-    else:
-        px, py = x_vals.copy(), y_vals.copy()
-
-    # Compute COG from projected coordinates with a wide step
-    # 50-ping step ≈ 2-4m, enough for stable bearing estimation
-    step = 50
-    cog_headings = np.zeros(len(nav_data), dtype=np.float64)
-    for i in range(len(nav_data)):
-        p_prev = max(0, i - step)
-        p_next = min(len(nav_data) - 1, i + step)
-
-        if p_prev == p_next:
-            cog_headings[i] = nav_data[i][2]  # fallback to instrument heading
-            continue
-
-        dx = px[p_next] - px[p_prev]
-        dy = py[p_next] - py[p_prev]
-        dist = np.sqrt(dx * dx + dy * dy)
-
-        if dist < 0.5:
-            cog_headings[i] = nav_data[i][2]
-        else:
-            cog_headings[i] = np.degrees(np.arctan2(dx, dy)) % 360
-
-    # Circular moving average to further smooth any GPS jitter
-    if HEADING_SMOOTH_WINDOW > 1:
-        window = HEADING_SMOOTH_WINDOW
-        if window % 2 == 0:
-            window += 1
-        half = window // 2
-
-        heading_smooth = np.copy(cog_headings)
-        for i in range(half, len(cog_headings) - half):
-            local = cog_headings[i - half:i + half + 1]
-            sin_mean = np.mean(np.sin(np.radians(local)))
-            cos_mean = np.mean(np.cos(np.radians(local)))
-            heading_smooth[i] = np.degrees(np.arctan2(sin_mean, cos_mean)) % 360
-
-        # Extend edge smoothing (use nearest smoothed value instead of raw heading)
-        heading_smooth[:half] = heading_smooth[half]
-        heading_smooth[-half:] = heading_smooth[-(half + 1)]
-    else:
-        heading_smooth = cog_headings
-
-    smoothed_nav = [(x_vals[i], y_vals[i], heading_smooth[i])
-                    for i in range(len(nav_data))]
-    return smoothed_nav, waterfall_rows
-
-
-def detect_side_channels(all_meta):
-    """
-    Identify port and starboard sidescan channels from All-Garmin-Sonar-MetaData.csv
-    using the `port_star_id` column (beam angle from boat centerline).
-
-    Pingverter mis-labels port/star on some RSDs, so trusting B002/B003 filenames
-    is unreliable. The beam angle is recorded per-ping by the Garmin device itself:
-      - negative port_star_id (e.g. -60°) = port
-      - positive port_star_id (e.g. +60°) = starboard
-      - NaN = not a sidescan beam (downscan, vertical, etc.)
-
-    Returns (port_channel_id, star_channel_id), either may be None if not found.
-    """
-    if 'channel_id' not in all_meta.columns or 'port_star_id' not in all_meta.columns:
-        return None, None
-
-    side = all_meta[['channel_id', 'port_star_id']].dropna()
-    if side.empty:
-        return None, None
-
-    medians = side.groupby('channel_id')['port_star_id'].median()
-    if medians.empty:
-        return None, None
-
-    port_channel = int(medians.idxmin()) if medians.min() < 0 else None
-    star_channel = int(medians.idxmax()) if medians.max() > 0 else None
-    return port_channel, star_channel
-
-
-def determine_utm_epsg(lats, lons):
-    """
-    Auto-detect the appropriate UTM EPSG code from data centroid.
-    Returns EPSG code as integer (e.g. 32615 for UTM zone 15N).
-    """
-    center_lat = np.mean(lats)
-    center_lon = np.mean(lons)
-
-    zone_number = int((center_lon + 180) / 6) + 1
-
-    if center_lat >= 0:
-        epsg = 32600 + zone_number  # Northern hemisphere
-    else:
-        epsg = 32700 + zone_number  # Southern hemisphere
-
-    return epsg
-
-
-def compute_next_offsets(meta_df):
-    """
-    Compute next record offsets from metadata.
-    Reading between consecutive offsets avoids bleeding into adjacent records.
-    """
-    next_offsets = np.full(len(meta_df), np.nan, dtype=np.float64)
-    if 'index' not in meta_df.columns or len(meta_df) < 2:
-        return next_offsets
-
-    offsets = pd.to_numeric(meta_df['index'], errors='coerce').to_numpy(dtype=np.float64)
-    for i in range(len(offsets) - 1):
-        curr_off = offsets[i]
-        next_off = offsets[i + 1]
-        if np.isfinite(curr_off) and np.isfinite(next_off) and next_off > curr_off:
-            next_offsets[i] = next_off
-    return next_offsets
-
-
-def read_ping_record(rsd_handle, file_size, offset, data_size, next_offset):
-    """
-    Read one ping record robustly.
-    Prefer [offset, next_offset) span when available; fallback to metadata size.
-    """
-    if offset < 0 or offset >= file_size:
-        return b""
-
-    ping_header_len = 37
-    fallback_read = max(0, data_size + ping_header_len)
-
-    if np.isfinite(next_offset) and next_offset > offset:
-        read_len = int(next_offset - offset)
-    else:
-        read_len = fallback_read
-
-    if read_len <= 0:
-        return b""
-
-    rsd_handle.seek(offset)
-    return rsd_handle.read(read_len)
-
-
-def extract_payload_candidates(record_data, sample_count, son_offset=None):
-    """
-    Build candidate payload interpretations from the tail of a variable-length record.
-    """
-    candidates = {}
-    if sample_count <= 0 or not record_data:
-        return candidates
-
-    n = int(sample_count)
-
-    def add_shifted(shift_bytes):
-        end = len(record_data) - shift_bytes
-        if end <= 0:
-            return
-
-        suffix = "" if shift_bytes == 0 else f"_s{shift_bytes}"
-
-        if end >= n:
-            tail_u8 = np.frombuffer(record_data[end - n:end], dtype=np.uint8).astype(np.float32)
-            candidates[f"u8_tail{suffix}"] = tail_u8
-            # Some channels encode useful intensity only in one nibble.
-            candidates[f"u8_tail_hi4{suffix}"] = np.floor(tail_u8 / 16.0) * 17.0
-            candidates[f"u8_tail_lo4{suffix}"] = np.mod(tail_u8, 16.0) * 17.0
-
-        if end >= (2 * n):
-            tail_2n = record_data[end - 2 * n:end]
-            raw_u8 = np.frombuffer(tail_2n, dtype=np.uint8)
-            u16_le = np.frombuffer(tail_2n, dtype="<u2")
-            u16_be = np.frombuffer(tail_2n, dtype=">u2")
-
-            candidates[f"u8_even{suffix}"] = raw_u8[0::2].astype(np.float32)
-            candidates[f"u8_odd{suffix}"] = raw_u8[1::2].astype(np.float32)
-            candidates[f"u8_even_hi4{suffix}"] = np.floor(raw_u8[0::2].astype(np.float32) / 16.0) * 17.0
-            candidates[f"u8_even_lo4{suffix}"] = np.mod(raw_u8[0::2].astype(np.float32), 16.0) * 17.0
-            candidates[f"u8_odd_hi4{suffix}"] = np.floor(raw_u8[1::2].astype(np.float32) / 16.0) * 17.0
-            candidates[f"u8_odd_lo4{suffix}"] = np.mod(raw_u8[1::2].astype(np.float32), 16.0) * 17.0
-            candidates[f"u16_le{suffix}"] = u16_le.astype(np.float32)
-            candidates[f"u16_be{suffix}"] = u16_be.astype(np.float32)
-
-            # High/low byte variants often reveal where Garmin packs effective intensity.
-            if shift_bytes == 0:
-                candidates["u16_le_hi"] = ((u16_le >> 8) & 0xFF).astype(np.float32)
-                candidates["u16_le_lo"] = (u16_le & 0xFF).astype(np.float32)
-
-    def add_anchored(start, prefix):
-        if start is None or start < 0:
-            return
-        if len(record_data) >= (start + n):
-            start_u8 = np.frombuffer(record_data[start:start + n], dtype=np.uint8).astype(np.float32)
-            candidates[f"{prefix}_u8"] = start_u8
-            candidates[f"{prefix}_u8_hi4"] = np.floor(start_u8 / 16.0) * 17.0
-            candidates[f"{prefix}_u8_lo4"] = np.mod(start_u8, 16.0) * 17.0
-        if len(record_data) >= (start + 2 * n):
-            block = record_data[start:start + 2 * n]
-            raw_u8 = np.frombuffer(block, dtype=np.uint8)
-            candidates[f"{prefix}_even"] = raw_u8[0::2].astype(np.float32)
-            candidates[f"{prefix}_odd"] = raw_u8[1::2].astype(np.float32)
-            candidates[f"{prefix}_even_hi4"] = np.floor(raw_u8[0::2].astype(np.float32) / 16.0) * 17.0
-            candidates[f"{prefix}_even_lo4"] = np.mod(raw_u8[0::2].astype(np.float32), 16.0) * 17.0
-            candidates[f"{prefix}_odd_hi4"] = np.floor(raw_u8[1::2].astype(np.float32) / 16.0) * 17.0
-            candidates[f"{prefix}_odd_lo4"] = np.mod(raw_u8[1::2].astype(np.float32), 16.0) * 17.0
-            candidates[f"{prefix}_u16_le"] = np.frombuffer(block, dtype="<u2").astype(np.float32)
-            candidates[f"{prefix}_u16_be"] = np.frombuffer(block, dtype=">u2").astype(np.float32)
-
-    add_shifted(0)
-    add_shifted(16)
-    add_shifted(23)
-    add_shifted(24)
-    add_shifted(32)
-    if son_offset is not None:
-        add_anchored(int(son_offset), "son")
-
-    return candidates
-
-
-def score_payload_line(samples):
-    """
-    Per-ping detail score. Higher = richer structure.
-    Entropy is intentionally NOT rewarded: uniform-distribution entropy is
-    maximized by random bytes, which is exactly the wrong-decode signature.
-    """
-    if samples is None or len(samples) < 16:
-        return -1e9
-
-    s = samples.astype(np.float64)
-    if np.allclose(s, s[0]):
-        return -1e9
-
-    p99, p01 = np.percentile(s, [99, 1])
-    spread = p99 - p01
-    if spread <= 1e-6:
-        return -1e9
-
-    s_norm = np.clip((s - p01) / spread, 0.0, 1.0)
-
-    contrast = float(np.std(s_norm))
-    high_freq = float(np.std(np.diff(s_norm)))
-
-    return contrast + 0.75 * high_freq
-
-
-def mode_simplicity_bonus(mode):
-    """
-    Nudge toward canonical modes. The top cluster (e.g. u8_odd + u8_odd_s16 +
-    u8_odd_s24 + u8_odd_s32) reads the same underlying bytes at different
-    offsets and scores within ~0.02 of each other; without a decisive bonus
-    the winner flips arbitrarily between runs.
-    """
-    bonus = 0.0
-    if "_s" not in mode:
-        bonus += 0.05
-    if mode in ("u8_tail", "u8_odd", "u8_even", "u16_le", "u16_be"):
-        bonus += 0.02
-    return bonus
-
-
-def range_profile_score(stack):
-    """
-    Reward stable range-dependent structure averaged across probes.
-    Correct decode: per-ping range profile has a nadir bump + decay at
-    roughly consistent sample indices, so the mean profile retains
-    low-frequency shape after smoothing. Wrong decode: each row is ~random,
-    so the mean profile is near-flat and loses most of its std when smoothed.
-
-    Returns smoothed_std / raw_std ∈ [0, 1]. Noise ≈ 1/sqrt(window) (~0.2);
-    real signal ≈ 0.7+.
-    """
-    if stack.ndim != 2 or stack.shape[0] < 2 or stack.shape[1] < 16:
-        return 0.0
-
-    s = stack.astype(np.float64)
-    p99 = np.percentile(s, 99, axis=1, keepdims=True)
-    p01 = np.percentile(s, 1, axis=1, keepdims=True)
-    spread = np.maximum(p99 - p01, 1e-6)
-    sn = np.clip((s - p01) / spread, 0.0, 1.0)
-
-    mean_profile = np.mean(sn, axis=0)
-    raw_std = float(np.std(mean_profile))
-    if raw_std < 1e-6:
-        return 0.0
-
-    window = max(3, min(21, len(mean_profile) // 20))
-    if window % 2 == 0:
-        window += 1
-    kernel = np.ones(window, dtype=np.float64) / float(window)
-    smoothed = np.convolve(mean_profile, kernel, mode='same')
-    return float(np.std(smoothed) / raw_std)
-
-
-def choose_payload_mode(rsd_handle, meta_df, next_offsets, file_size, side_name):
-    """
-    Auto-select payload decoding mode.
-
-    Scoring combines three independent signals:
-      - per-ping detail (contrast + high-frequency variation)
-      - adjacent-ping correlation (true backscatter is correlated 0.7-0.95
-        between neighbors; random bytes are uncorrelated)
-      - aggregate range-profile structure (correct decode produces a
-        stable nadir bump + decay; noise produces a flat mean profile)
-
-    A small simplicity bonus breaks near-ties toward canonical modes.
-    """
-    mode_names = list(PAYLOAD_MODES) + list(PAYLOAD_EXTRA_MODES)
-    per_ping_scores = {m: [] for m in mode_names}
-    adjacent_corrs = {m: [] for m in mode_names}
-    sample_stacks = {m: [] for m in mode_names}
-
-    has_ping_cnt = 'ping_cnt' in meta_df.columns
-    has_speed = 'speed_ms' in meta_df.columns
-    has_son_offset = 'son_offset' in meta_df.columns
-
-    # Speed filter excludes docked/idling pings at trip endpoints that
-    # otherwise degrade the probe set with weak signal.
-    valid_positions = []
-    for i, row in meta_df.iterrows():
-        if pd.isna(row.get('index')) or pd.isna(row.get('data_size')):
-            continue
-        if has_speed and MIN_SPEED_MS > 0:
-            speed = row.get('speed_ms')
-            if pd.notna(speed) and speed < MIN_SPEED_MS:
-                continue
-        valid_positions.append(i)
-
-    if len(valid_positions) < 2:
-        return "u8_tail"
-
-    # Each probe needs a following ping for adjacent-ping correlation.
-    probe_ceiling = len(valid_positions) - 1
-    probe_count = min(PAYLOAD_PROBE_PINGS, probe_ceiling)
-    probe_idx = np.linspace(0, probe_ceiling - 1, probe_count, dtype=np.int32)
-
-    def read_candidates(row_pos):
-        row = meta_df.iloc[row_pos]
-        offset = int(row['index'])
-        data_size = int(row['data_size'])
-        next_off = next_offsets[row_pos]
-        if has_ping_cnt and pd.notna(row.get('ping_cnt')) and row['ping_cnt'] > 0:
-            n_samples = int(row['ping_cnt'])
-        else:
-            n_samples = FALLBACK_SAMPLE_COUNT
-        record_data = read_ping_record(rsd_handle, file_size, offset, data_size, next_off)
-        if len(record_data) < 32:
-            return None
-        son_offset = int(row['son_offset']) if (has_son_offset and pd.notna(row.get('son_offset'))) else None
-        return extract_payload_candidates(record_data, n_samples, son_offset=son_offset)
-
-    for k in probe_idx:
-        cand_a = read_candidates(valid_positions[k])
-        cand_b = read_candidates(valid_positions[k + 1])
-        if cand_a is None or cand_b is None:
-            continue
-
-        for mode in mode_names:
-            a = cand_a.get(mode)
-            b = cand_b.get(mode)
-            if a is None or b is None or len(a) < 16:
-                continue
-
-            per_ping_scores[mode].append(score_payload_line(a))
-            sample_stacks[mode].append(a)
-
-            n = min(len(a), len(b), 1024)
-            if n >= 32:
-                ar = a[:n].astype(np.float64) - np.mean(a[:n])
-                br = b[:n].astype(np.float64) - np.mean(b[:n])
-                denom = (np.linalg.norm(ar) * np.linalg.norm(br)) + 1e-6
-                adjacent_corrs[mode].append(float(np.dot(ar, br) / denom))
-
-    score_details = {}
-    for mode in mode_names:
-        raw_scores = per_ping_scores[mode]
-        attempted = len(raw_scores)
-        valid = [s for s in raw_scores if s > -1e8]
-        # Require ≥25% of probes to pass the per-ping filter; a mode that
-        # survives aggregation but fails on most pings produces a black mosaic.
-        min_required = max(3, attempted // 4) if attempted else 0
-        if not valid or len(valid) < min_required:
-            score_details[mode] = {
-                "total": -1e9, "per_ping": -1e9, "corr": 0.0,
-                "profile": 0.0, "bonus": 0.0, "valid": len(valid),
-            }
-            continue
-
-        per_ping = float(np.mean(valid))
-        corr_mean = float(np.mean(adjacent_corrs[mode])) if adjacent_corrs[mode] else 0.0
-
-        stack = sample_stacks[mode]
-        profile = 0.0
-        if len(stack) >= 2:
-            min_len = min(len(s) for s in stack)
-            if min_len >= 16:
-                arr = np.stack([s[:min_len] for s in stack], axis=0)
-                profile = range_profile_score(arr)
-
-        bonus = mode_simplicity_bonus(mode)
-        total = per_ping + 1.5 * corr_mean + 1.0 * profile + bonus
-        score_details[mode] = {
-            "total": total, "per_ping": per_ping, "corr": corr_mean,
-            "profile": profile, "bonus": bonus, "valid": len(valid),
-        }
-
-    best_mode = max(score_details, key=lambda m: score_details[m]["total"])
-
-    ranked = sorted(score_details.items(), key=lambda x: -x[1]["total"])
-    top = ranked[:5]
-    print(f"  Auto-selected payload mode for {side_name}: {best_mode}")
-    print(f"    Top candidates (total = per_ping + 1.5*corr + 1.0*profile + bonus):")
-    for mode, d in top:
-        print(
-            f"      {mode:>18s}: total={d['total']:.3f}  "
-            f"per_ping={d['per_ping']:.3f}  corr={d['corr']:.3f}  "
-            f"profile={d['profile']:.3f}  bonus={d['bonus']:.3f}  valid={d['valid']}"
-        )
-    if len(ranked) >= 2:
-        margin = ranked[0][1]["total"] - ranked[1][1]["total"]
-        if margin < 0.02:
-            print(f"    WARNING: top two modes within {margin:.3f} — decode is ambiguous")
-
-    return best_mode
-
-
-def extract_nav_point(row):
-    """
-    Extract navigation tuple in whichever coordinate columns exist.
-    """
-    x_coord, y_coord = None, None
-    if pd.notna(row.get('lon')) and pd.notna(row.get('lat')):
-        x_coord = float(row['lon'])
-        y_coord = float(row['lat'])
-    elif pd.notna(row.get('e')) and pd.notna(row.get('n')):
-        x_coord = float(row['e'])
-        y_coord = float(row['n'])
-
-    if x_coord is None:
+def summarize_channels(rec, header):
+    """One summary dict per channel id found in the records."""
+    ping = (rec["state"] == 2) & (rec["n_samples"] > 0)
+    out = {}
+    for cid in np.unique(rec["chan"][ping]):
+        m = ping & (rec["chan"] == cid)
+        beams = rec["beam"][m]
+        beam = int(np.bincount(beams[beams >= 0]).argmax()) if np.any(beams >= 0) else -1
+        ang = rec["side_angle"][m]
+        ang = ang[np.isfinite(ang)]
+        info = dict(header["channels"].get(int(cid), {}))
+        info.pop("gain_table", None)
+        info.update({
+            "channel_id": int(cid),
+            "pings": int(m.sum()),
+            "beam": beam,
+            "beam_name": BEAM_NAMES.get(beam, "unknown"),
+            "side_angle_deg": float(np.median(ang)) if ang.size else None,
+            "median_samples": int(np.median(rec["n_samples"][m])),
+        })
+        for key, src in (("beamwidth_across_deg", "bw_across"), ("beamwidth_along_deg", "bw_along")):
+            v = rec[src][m]
+            v = v[np.isfinite(v)]
+            info[key] = float(np.median(v)) if v.size else None
+        out[int(cid)] = info
+    return out
+
+
+def select_side_channels(channels):
+    """Pick the port and starboard sidescan channels from the decoded beam data."""
+    def side_of(c):
+        ang = c.get("side_angle_deg")
+        if c["beam"] in (2, 3) or (ang is not None and abs(ang) > 1.0 and c["beam"] not in (1, 4)):
+            if ang is not None and abs(ang) > 1.0:
+                return "port" if ang < 0 else "star"
+            return "port" if c["beam"] == 2 else "star"
         return None
 
-    heading = float(row['instr_heading']) if pd.notna(row.get('instr_heading')) else 0.0
-    return x_coord, y_coord, heading
+    picked = {}
+    for side, override in (("port", PORT_CHANNEL_OVERRIDE_ID), ("star", STAR_CHANNEL_OVERRIDE_ID)):
+        if override is not None:
+            if int(override) not in channels:
+                raise ValueError(f"{side} channel override {override} not present "
+                                 f"(channels: {sorted(channels)})")
+            picked[side] = int(override)
+            continue
+        cands = [c for c in channels.values() if side_of(c) == side]
+        if cands:
+            # several sidescan frequencies may be recorded; use the one with most pings
+            cands.sort(key=lambda c: (-c["pings"], c["channel_id"]))
+            picked[side] = cands[0]["channel_id"]
+            if len(cands) > 1:
+                others = ", ".join(str(c["channel_id"]) for c in cands[1:])
+                print(f"  NOTE: additional {side} sidescan channels present ({others}); "
+                      f"using {picked[side]}. Set the *_CHANNEL_OVERRIDE_ID to change.")
+    return picked.get("port"), picked.get("star")
 
 
-def process_side(rsd_handle, meta_df, side_name, sign, transformer=None, payload_mode_override="auto",
-                 reverse_samples=False, heading_offset_deg=0.0):
+def load_samples(mm, rec, idx, label):
+    """Read the sonar samples of the given records into a (pings, samples) uint16 array.
+
+    Samples start immediately after the record body structure. If the unit
+    also stored a shading plane it follows the intensity samples, so reading
+    from the front is correct in both cases.
     """
-    Reads and processes one side (port or starboard) of sidescan data.
+    n = len(idx)
+    ns = rec["n_samples"][idx].astype(np.int64)
+    son_len = rec["son_len"][idx].astype(np.int64)
+    width = int(ns.max())
+    out = np.zeros((n, width), dtype=np.uint16)
+    good = np.ones(n, dtype=bool)
+    n_crc = n_short = n_bytes = 0
+    offs = rec["off"][idx]
+    body_off = rec["body_off"][idx]
+    son_off = rec["son_off"][idx]
+    dsize = rec["dsize"][idx]
+    crcs = rec["data_crc"][idx]
+    for k in _progress(range(n), f"  Reading {label} samples"):
+        o = int(offs[k])
+        body = mm[o + int(body_off[k]):o + int(body_off[k]) + int(dsize[k])]
+        if VERIFY_CRC and garmin_crc(body) != int(crcs[k]):
+            good[k] = False
+            n_crc += 1
+            continue
+        rel = int(son_off[k]) - int(body_off[k])
+        cnt = int(ns[k])
+        if son_len[k] >= 2 * cnt:
+            out[k, :cnt] = np.frombuffer(body, dtype="<u2", count=cnt, offset=rel)
+        elif son_len[k] >= cnt:                      # 8-bit samples
+            out[k, :cnt] = np.frombuffer(body, dtype=np.uint8, count=cnt, offset=rel).astype(np.uint16) << 8
+            n_bytes += 1
+        else:
+            good[k] = False
+            n_short += 1
+    if n_crc:
+        print(f"  WARNING: {n_crc} {label} records failed the CRC check and were skipped")
+    if n_short:
+        print(f"  WARNING: {n_short} {label} records were shorter than their sample count")
+    if n_bytes:
+        print(f"  NOTE: {n_bytes} {label} records hold 8-bit samples (scaled to 16-bit)")
+    return out, good
 
-    Pipeline order: TVG -> Slant Range Correction -> Stack -> EGN -> Despeckle
 
-    Uses per-ping metadata (max_range, pixM, ping_cnt) when available
-    instead of hardcoded global values.
+# =============================================================================
+# NAVIGATION
+# =============================================================================
+
+def determine_utm_epsg(lats, lons):
+    """EPSG code of the UTM zone containing the survey."""
+    lon = float(np.nanmedian(lons))
+    lat = float(np.nanmedian(lats))
+    zone = int((lon + 180.0) / 6.0) % 60 + 1
+    return (32600 if lat >= 0 else 32700) + zone
+
+
+class Track:
+    """Smoothed vessel track on a uniform time grid."""
+
+    GRID_DT = 0.1            # seconds
+    MAX_GAP_S = 3.0          # nav gaps longer than this split the track
+    MAX_SPEED = 40.0         # m/s; faster jumps are treated as position glitches
+
+    def __init__(self, t, e, n, pos_sigma_s, head_sigma_s):
+        order = np.argsort(t, kind="stable")
+        t, e, n = t[order], e[order], n[order]
+        keep = self._reject_spikes(t, e, n)
+        self.n_rejected = int((~keep).sum())
+        t, e, n = t[keep], e[keep], n[keep]
+        if t.size < 10:
+            raise ValueError("not enough valid positions in file")
+        dt = self.GRID_DT
+        self.t0 = float(t[0])
+        nb = int(math.ceil((float(t[-1]) - self.t0) / dt)) + 1
+        b = np.clip(np.round((t - self.t0) / dt).astype(np.int64), 0, nb - 1)
+        cnt = np.bincount(b, minlength=nb)
+        self.e_ref = float(np.median(e))
+        self.n_ref = float(np.median(n))
+        se = np.bincount(b, weights=e - self.e_ref, minlength=nb)
+        sn = np.bincount(b, weights=n - self.n_ref, minlength=nb)
+        have = cnt > 0
+        grid = np.arange(nb)
+        eg = np.interp(grid, grid[have], se[have] / cnt[have])
+        ng = np.interp(grid, grid[have], sn[have] / cnt[have])
+
+        # distance (in grid steps) to the nearest populated node -> gap mask
+        idx_have = np.flatnonzero(have)
+        nearest = np.searchsorted(idx_have, grid)
+        left = idx_have[np.clip(nearest - 1, 0, idx_have.size - 1)]
+        right = idx_have[np.clip(nearest, 0, idx_have.size - 1)]
+        gap = np.minimum(np.abs(grid - left), np.abs(right - grid)) * dt
+        self.in_gap = gap > self.MAX_GAP_S / 2.0
+
+        self.e = np.empty(nb)
+        self.n = np.empty(nb)
+        self.speed = np.zeros(nb)
+        self.heading = np.zeros(nb)
+        self.curvature = np.zeros(nb)
+        # smooth each continuous stretch on its own
+        edges = np.flatnonzero(np.diff(self.in_gap.astype(np.int8)) != 0) + 1
+        bounds = np.concatenate([[0], edges, [nb]])
+        for a, bnd in zip(bounds[:-1], bounds[1:]):
+            sl = slice(a, bnd)
+            if self.in_gap[a] or bnd - a < 5:
+                self.e[sl], self.n[sl] = eg[sl], ng[sl]
+                self.in_gap[sl] = True
+                continue
+            ep = gaussian_filter1d(eg[sl], pos_sigma_s / dt, mode="nearest")
+            npos = gaussian_filter1d(ng[sl], pos_sigma_s / dt, mode="nearest")
+            eh = gaussian_filter1d(eg[sl], head_sigma_s / dt, mode="nearest")
+            nh = gaussian_filter1d(ng[sl], head_sigma_s / dt, mode="nearest")
+            self.e[sl], self.n[sl] = ep, npos
+            self.speed[sl] = np.hypot(np.gradient(ep, dt), np.gradient(npos, dt))
+            ve, vn = np.gradient(eh, dt), np.gradient(nh, dt)
+            hd = np.unwrap(np.arctan2(ve, vn))
+            self.heading[sl] = hd
+            vh = np.maximum(np.hypot(ve, vn), 0.05)
+            self.curvature[sl] = np.gradient(hd, dt) / vh          # rad per metre
+        self.nb = nb
+
+    @classmethod
+    def _reject_spikes(cls, t, e, n):
+        keep = np.ones(t.size, dtype=bool)
+        for _ in range(3):
+            idx = np.flatnonzero(keep)
+            if idx.size < 3:
+                break
+            dtt = np.maximum(np.diff(t[idx]), 0.02)
+            v = np.hypot(np.diff(e[idx]), np.diff(n[idx])) / dtt
+            fast = v > cls.MAX_SPEED
+            bad = np.zeros(idx.size, dtype=bool)
+            bad[1:-1] = fast[:-1] & fast[1:]
+            if not bad.any():
+                break
+            keep[idx[bad]] = False
+        return keep
+
+    def at(self, t):
+        """Interpolate the track at times t -> dict of arrays."""
+        x = (np.asarray(t, dtype=np.float64) - self.t0) / self.GRID_DT
+        grid = np.arange(self.nb)
+        inside = (x >= 0) & (x <= self.nb - 1)
+        gap = np.interp(x, grid, self.in_gap.astype(np.float64)) > 0
+        return {
+            "e": np.interp(x, grid, self.e) + self.e_ref,
+            "n": np.interp(x, grid, self.n) + self.n_ref,
+            "speed": np.interp(x, grid, self.speed),
+            "heading": np.interp(x, grid, self.heading),
+            "curvature": np.interp(x, grid, self.curvature),
+            "valid": inside & ~gap,
+        }
+
+
+# =============================================================================
+# ALTITUDE
+# =============================================================================
+
+def clean_altitude(depth_m, max_range_m):
+    """Despike / gap-fill the recorded bottom depth. Returns (altitude, usable fraction)."""
+    d = np.asarray(depth_m, dtype=np.float64).copy()
+    ok = np.isfinite(d) & (d > 0.2) & (d < 0.95 * max_range_m)
+    frac = float(ok.mean()) if d.size else 0.0
+    if ok.sum() < 10:
+        return np.full(d.size, np.nan), frac
+    grid = np.arange(d.size)
+    filled = np.interp(grid, grid[ok], d[ok])
+    med = median_filter(filled, size=9, mode="nearest")
+    spike = np.abs(filled - med) > np.maximum(0.25, 0.10 * med)
+    filled[spike] = med[spike]
+    return filled, frac
+
+
+def first_return_range(raw, r0, dr, lo_m, hi_m, width=16):
+    """Slant range of the strongest dark-to-bright step (water column -> seabed) per ping.
+
+    raw: (pings, samples) float array. lo_m / hi_m: per-ping search limits.
+    Returns (range_m, contrast) with range NaN where no step was found.
     """
-    print(f"\n--- Processing {side_name} Side ---")
+    n, ns = raw.shape
+    w = int(min(width, max(2, ns // 16)))
+    cs = np.zeros((n, ns + 1), dtype=np.float64)
+    np.cumsum(raw, axis=1, out=cs[:, 1:])
+    # step[c] compares the w samples after boundary c with the w samples before it
+    step = (cs[:, 2 * w:] - 2.0 * cs[:, w:-w] + cs[:, :-2 * w]) / w
+    c = np.arange(w, ns - w + 1)[None, :]
+    rng = r0[:, None] + c * dr[:, None]
+    step[(rng < lo_m[:, None]) | (rng > hi_m[:, None])] = -np.inf
+    best = np.argmax(step, axis=1)
+    rows = np.arange(n)
+    contrast = step[rows, best]
+    out = rng[rows, best].astype(np.float64)
+    out[~np.isfinite(contrast)] = np.nan
+    return out, contrast
 
-    waterfall_rows = []
-    nav_data = []
-    meta_df = meta_df.reset_index(drop=True)
-    next_offsets = compute_next_offsets(meta_df)
 
-    file_size = os.path.getsize(RSD_FILE)
+def altitude_offset_from_sidescan(wf, r0, dr, alt):
+    """Median difference between the sidescan first return and the recorded depth."""
+    n = wf.shape[0]
+    step = max(1, n // 4000)
+    sel = np.arange(0, n, step)
+    raw = wf[sel].astype(np.float32)
+    rng, contrast = first_return_range(raw, r0[sel], dr[sel], alt[sel] - 0.75, alt[sel] + 0.75)
+    diff = rng - alt[sel]
+    ok = np.isfinite(diff) & (contrast > 0)
+    if ok.sum() < 50:
+        return 0.0, float("nan"), 0
+    med = float(np.median(diff[ok]))
+    mad = float(1.4826 * np.median(np.abs(diff[ok] - med)))
+    return med, mad, int(ok.sum())
 
-    # Check which per-ping metadata columns are available
-    has_max_range = 'max_range' in meta_df.columns
-    has_son_offset = 'son_offset' in meta_df.columns
-    has_speed = 'speed_ms' in meta_df.columns
-    has_ping_cnt = 'ping_cnt' in meta_df.columns
 
-    if has_max_range:
-        print(f"  Using per-ping max_range from metadata")
+def altitude_from_sidescan(wf, r0, dr, max_range):
+    """Fallback altitude: track the first seabed return in the sidescan data.
+
+    Two passes: a heavily smoothed track that cannot be fooled by fish or noise, then a
+    per-ping search close to it so that wave heave (which moves the first return by
+    several centimetres from ping to ping) is followed rather than averaged away.
+    """
+    n = wf.shape[0]
+    coarse = np.full(n, np.nan)
+    chunks = [(a, min(n, a + 4000)) for a in range(0, n, 4000)]
+    for a, b in chunks:
+        lo, hi = max(0, a - 8), min(n, b + 8)
+        raw = uniform_filter1d(wf[lo:hi].astype(np.float32), size=9, axis=0, mode="nearest")
+        raw = raw[a - lo:a - lo + (b - a)]
+        rng, _ = first_return_range(raw, r0[a:b], dr[a:b],
+                                    np.full(b - a, max(0.4, BLANKING_M + 0.1)),
+                                    0.6 * max_range[a:b], width=24)
+        coarse[a:b] = rng
+    ok = np.isfinite(coarse)
+    if ok.sum() < 10:
+        return coarse
+    grid = np.arange(n)
+    coarse = median_filter(np.interp(grid, grid[ok], coarse[ok]), size=31, mode="nearest")
+
+    alt = coarse.copy()
+    for a, b in chunks:
+        lo, hi = max(0, a - 2), min(n, b + 2)
+        raw = uniform_filter1d(wf[lo:hi].astype(np.float32), size=3, axis=0, mode="nearest")
+        raw = raw[a - lo:a - lo + (b - a)]
+        reach = np.maximum(0.4, 0.15 * coarse[a:b])
+        rng, _ = first_return_range(raw, r0[a:b], dr[a:b], np.maximum(coarse[a:b] - reach, 0.3),
+                                    coarse[a:b] + reach, width=10)
+        found = np.isfinite(rng)
+        alt[a:b][found] = rng[found]
+    return median_filter(alt, size=5, mode="nearest")
+
+
+# =============================================================================
+# RADIOMETRY
+# =============================================================================
+
+def absorption_db_per_m(freq_khz, temp_c, salinity_ppt, depth_m=2.0, ph=8.0):
+    """Francois & Garrison (1982) seawater absorption, returned in dB per metre."""
+    f, t, s, d = float(freq_khz), float(temp_c), max(float(salinity_ppt), 0.0), float(depth_m)
+    c = 1412.0 + 3.21 * t + 1.19 * s + 0.0167 * d
+    theta = 273.0 + t
+    boric = mgso4 = 0.0
+    if s > 0:
+        a1 = (8.86 / c) * 10.0 ** (0.78 * ph - 5.0)
+        f1 = 2.8 * math.sqrt(s / 35.0) * 10.0 ** (4.0 - 1245.0 / theta)
+        boric = a1 * f1 * f * f / (f1 * f1 + f * f)
+        a2 = 21.44 * (s / c) * (1.0 + 0.025 * t)
+        p2 = 1.0 - 1.37e-4 * d + 6.2e-9 * d * d
+        f2 = (8.17 * 10.0 ** (8.0 - 1990.0 / theta)) / (1.0 + 0.0018 * (s - 35.0))
+        mgso4 = a2 * p2 * f2 * f * f / (f2 * f2 + f * f)
+    if t <= 20.0:
+        a3 = 4.937e-4 - 2.59e-5 * t + 9.11e-7 * t * t - 1.50e-8 * t ** 3
     else:
-        print(f"  Using fallback max_range = {MAX_RANGE_FALLBACK}m")
-
-    if payload_mode_override and payload_mode_override != "auto":
-        payload_mode = payload_mode_override
-        print(f"  Forced payload mode for {side_name}: {payload_mode}")
-    else:
-        payload_mode = choose_payload_mode(rsd_handle, meta_df, next_offsets, file_size, side_name)
-
-    skipped_slow = 0
-    skipped_no_nav = 0
-    skipped_decode = 0
-    skipped_meta_nan = 0
-    skipped_offset_eof = 0
-    skipped_short_record = 0
-    skipped_empty_payload = 0
-    skipped_bad_range = 0
-    skipped_empty_corrected = 0
-    skipped_exception = 0
-
-    for idx, row in tqdm(meta_df.iterrows(), total=len(meta_df), desc="Reading"):
-        if pd.isna(row['index']) or pd.isna(row['data_size']):
-            skipped_meta_nan += 1
-            continue
-        offset = int(row['index'])
-        if offset >= file_size:
-            skipped_offset_eof += 1
-            continue
-
-        # Skip near-stationary pings (GPS pileup)
-        if has_speed and MIN_SPEED_MS > 0:
-            speed = row['speed_ms']
-            if pd.notna(speed) and speed < MIN_SPEED_MS:
-                skipped_slow += 1
-                continue
-
-        rsd_handle.seek(offset)
-        try:
-            body_size = int(row['data_size'])
-            next_off = next_offsets[idx]
-            record_data = read_ping_record(rsd_handle, file_size, offset, body_size, next_off)
-
-            if len(record_data) < 32:
-                skipped_short_record += 1
-                continue
-
-            if has_ping_cnt and pd.notna(row['ping_cnt']) and row['ping_cnt'] > 0:
-                n_samples = int(row['ping_cnt'])
-            else:
-                n_samples = FALLBACK_SAMPLE_COUNT
-
-            son_offset = int(row['son_offset']) if ('son_offset' in meta_df.columns and pd.notna(row.get('son_offset'))) else None
-            candidates = extract_payload_candidates(record_data, n_samples, son_offset=son_offset)
-            raw_intensities = candidates.get(payload_mode)
-            if raw_intensities is None and candidates:
-                # Fallback to first available mode for this ping if chosen mode is unavailable.
-                raw_intensities = next(iter(candidates.values()))
-            if raw_intensities is None:
-                skipped_decode += 1
-                continue
-
-            if len(raw_intensities) == 0:
-                skipped_empty_payload += 1
-                continue
-            if reverse_samples:
-                raw_intensities = raw_intensities[::-1].copy()
-
-            # Per-ping range from metadata, or fallback
-            if has_max_range and pd.notna(row['max_range']):
-                ping_max_range = float(row['max_range'])
-            else:
-                ping_max_range = MAX_RANGE_FALLBACK
-
-            # Per-side range overrides (useful when metadata reports wrong swath width).
-            if sign < 0 and PORT_MAX_RANGE_OVERRIDE_M is not None:
-                ping_max_range = float(PORT_MAX_RANGE_OVERRIDE_M)
-            elif sign > 0 and STARBOARD_MAX_RANGE_OVERRIDE_M is not None:
-                ping_max_range = float(STARBOARD_MAX_RANGE_OVERRIDE_M)
-
-            if sign < 0:
-                ping_max_range *= PORT_RANGE_SCALE
-            else:
-                ping_max_range *= STARBOARD_RANGE_SCALE
-
-            if ping_max_range is None or ping_max_range <= 0:
-                skipped_bad_range += 1
-                continue
-
-            # Compute slant ranges for this ping's samples
-            slant_ranges = np.linspace(0, ping_max_range, len(raw_intensities))
-
-            # TVG correction (in dB space, returns float32)
-            if APPLY_TVG:
-                corrected_intensities = apply_tvg_correction(
-                    raw_intensities, slant_ranges, TVG_SPREADING_DB, ABSORPTION_COEFF)
-            else:
-                corrected_intensities = raw_intensities.astype(np.float32)
-
-            # Slant range -> ground range correction with nadir masking
-            depth = row['inst_dep_m'] if pd.notna(row['inst_dep_m']) else 1.0
-            corrected = slant_range_correction(
-                corrected_intensities, depth, ping_max_range,
-                OUTPUT_RESOLUTION, NADIR_MASK_BINS)
-
-            if len(corrected) > 0:
-                nav_point = extract_nav_point(row)
-                if nav_point is None:
-                    # Keep intensity/nav arrays strictly aligned to avoid row shifts in georeferencing.
-                    skipped_no_nav += 1
-                    continue
-                waterfall_rows.append(corrected)
-                x_nav, y_nav, h_nav = nav_point
-                nav_data.append((x_nav, y_nav, (h_nav + heading_offset_deg) % 360.0))
-            else:
-                skipped_empty_corrected += 1
-
-        except Exception:
-            skipped_exception += 1
-            continue
-
-    total_in = len(meta_df)
-    total_kept = len(waterfall_rows)
-    total_skipped = (skipped_slow + skipped_no_nav + skipped_decode + skipped_meta_nan
-                     + skipped_offset_eof + skipped_short_record + skipped_empty_payload
-                     + skipped_bad_range + skipped_empty_corrected + skipped_exception)
-
-    if skipped_slow > 0:
-        print(f"  Skipped {skipped_slow} near-stationary pings (speed < {MIN_SPEED_MS} m/s)")
-    if skipped_meta_nan > 0:
-        print(f"  Skipped {skipped_meta_nan} pings with NaN index or data_size in metadata")
-    if skipped_offset_eof > 0:
-        print(f"  Skipped {skipped_offset_eof} pings with offset past end of file")
-    if skipped_short_record > 0:
-        print(f"  Skipped {skipped_short_record} pings with record < 32 bytes")
-    if skipped_empty_payload > 0:
-        print(f"  Skipped {skipped_empty_payload} pings with empty decoded payload")
-    if skipped_bad_range > 0:
-        print(f"  Skipped {skipped_bad_range} pings with non-positive max_range")
-    if skipped_empty_corrected > 0:
-        print(f"  Skipped {skipped_empty_corrected} pings where ground-range correction returned empty (depth >= max_range?)")
-    if skipped_no_nav > 0:
-        print(f"  Skipped {skipped_no_nav} pings with missing navigation")
-    if skipped_decode > 0:
-        print(f"  Skipped {skipped_decode} pings that could not decode payload")
-    if skipped_exception > 0:
-        print(f"  Skipped {skipped_exception} pings due to read/decode exceptions")
-    print(f"  Kept {total_kept} / {total_in} pings ({total_skipped} skipped)")
-
-    if not waterfall_rows:
-        print("  No valid data found.")
-        return None, None, None, None
-
-    if len(nav_data) != len(waterfall_rows):
-        aligned_len = min(len(nav_data), len(waterfall_rows))
-        nav_data = nav_data[:aligned_len]
-        waterfall_rows = waterfall_rows[:aligned_len]
-
-    # Smooth headings and filter outliers
-    print("  Smoothing navigation data...")
-    nav_data, waterfall_rows = smooth_and_filter_nav(nav_data, waterfall_rows, transformer=transformer)
-
-    if not waterfall_rows:
-        print("  No valid data after filtering.")
-        return None, None, None, None
-
-    # Stack into waterfall (float32 to preserve TVG dynamic range)
-    print("  Stacking waterfall...")
-    max_len = max(len(r) for r in waterfall_rows)
-    waterfall = np.zeros((len(waterfall_rows), max_len), dtype=np.float32)
-    for i, r in enumerate(waterfall_rows):
-        waterfall[i, :len(r)] = r
-
-    if APPLY_ROW_BALANCE:
-        print("  Balancing ping levels...")
-        waterfall = balance_ping_levels(waterfall)
-
-    # EGN (beam pattern normalization) - applied BEFORE despeckle
-    print("  Applying Gain Normalization...")
-    egn_curve = compute_egn_curve(waterfall)
-    waterfall = apply_egn(waterfall, egn_curve)
-
-    # Despeckle AFTER EGN (preserves beam pattern statistics for EGN)
-    if APPLY_DESPECKLE:
-        print("  Applying despeckle filter...")
-        waterfall = median_filter(waterfall, size=DESPECKLE_SIZE).astype(np.float32)
-
-    # Texture BEFORE Lee: Lee suppresses the local variance that
-    # calculate_texture measures. Median despeckle has already removed
-    # impulse noise, so residual variance is substrate-driven.
-    texture_img = calculate_texture(waterfall, TEXTURE_WINDOW_SIZE)
-
-    if APPLY_LEE_FILTER:
-        print("  Applying adaptive Lee filter...")
-        waterfall = lee_despeckle(waterfall, window_size=LEE_WINDOW_SIZE)
-
-    return waterfall, texture_img, nav_data, 1 if sign == 1 else -1
-
-
-def process_downscan_nadir(rsd_handle, meta_df):
-    """
-    Extract bottom-return intensity per ping from the downscan channel.
-    The sample at slant_range ≈ instrument depth is the seafloor return
-    directly below the boat. Returns list of (x, y, heading, intensity).
-
-    Bottom detection: seeded from `inst_dep_m`, refined by local-maximum
-    search to handle small metadata errors and sample reversal.
-    """
-    print(f"\n--- Processing Downscan (nadir fill) ---")
-
-    meta_df = meta_df.reset_index(drop=True)
-    next_offsets = compute_next_offsets(meta_df)
-    file_size = os.path.getsize(RSD_FILE)
-
-    has_speed = 'speed_ms' in meta_df.columns
-    has_ping_cnt = 'ping_cnt' in meta_df.columns
-    has_max_range = 'max_range' in meta_df.columns
-    has_son_offset = 'son_offset' in meta_df.columns
-
-    if DOWNSCAN_PAYLOAD_MODE_OVERRIDE and DOWNSCAN_PAYLOAD_MODE_OVERRIDE != "auto":
-        payload_mode = DOWNSCAN_PAYLOAD_MODE_OVERRIDE
-        print(f"  Forced downscan payload mode: {payload_mode}")
-    else:
-        payload_mode = choose_payload_mode(rsd_handle, meta_df, next_offsets, file_size, "Downscan")
-
-    results = []
-    skipped_slow = 0
-    skipped_decode = 0
-    skipped_no_nav = 0
-    skipped_depth = 0
-
-    for idx, row in tqdm(meta_df.iterrows(), total=len(meta_df), desc="Downscan"):
-        if pd.isna(row['index']) or pd.isna(row['data_size']):
-            continue
-        offset = int(row['index'])
-        if offset >= file_size:
-            continue
-
-        if has_speed and MIN_SPEED_MS > 0:
-            speed = row.get('speed_ms')
-            if pd.notna(speed) and speed < MIN_SPEED_MS:
-                skipped_slow += 1
-                continue
-
-        try:
-            body_size = int(row['data_size'])
-            next_off = next_offsets[idx]
-            record_data = read_ping_record(rsd_handle, file_size, offset, body_size, next_off)
-            if len(record_data) < 32:
-                continue
-
-            if has_ping_cnt and pd.notna(row['ping_cnt']) and row['ping_cnt'] > 0:
-                n_samples = int(row['ping_cnt'])
-            else:
-                n_samples = FALLBACK_SAMPLE_COUNT
-
-            son_offset = int(row['son_offset']) if (has_son_offset and pd.notna(row.get('son_offset'))) else None
-            candidates = extract_payload_candidates(record_data, n_samples, son_offset=son_offset)
-            raw = candidates.get(payload_mode)
-            if raw is None and candidates:
-                raw = next(iter(candidates.values()))
-            if raw is None or len(raw) == 0:
-                skipped_decode += 1
-                continue
-
-            depth = float(row['inst_dep_m']) if pd.notna(row.get('inst_dep_m')) else 0.0
-            ping_max_range = float(row['max_range']) if (has_max_range and pd.notna(row['max_range'])) else MAX_RANGE_FALLBACK
-            if depth <= 0 or ping_max_range <= 0:
-                skipped_depth += 1
-                continue
-
-            # Seed bottom index from metadata depth, then refine via local peak.
-            expected = int(np.clip((depth / ping_max_range) * len(raw), 0, len(raw) - 1))
-            search_half = max(4, int(0.15 * len(raw)))
-            lo_s = max(int(0.03 * len(raw)), expected - search_half)
-            hi_s = min(len(raw), expected + search_half)
-            if lo_s < hi_s:
-                bottom_idx = lo_s + int(np.argmax(raw[lo_s:hi_s]))
-            else:
-                bottom_idx = expected
-
-            # Average over a vertical window of real seafloor samples.
-            win = max(1, int((DOWNSCAN_BOTTOM_WINDOW_M / ping_max_range) * len(raw) / 2))
-            lo = max(0, bottom_idx - win)
-            hi = min(len(raw), bottom_idx + win + 1)
-            if lo >= hi:
-                skipped_decode += 1
-                continue
-
-            bottom_intensity = float(np.mean(raw[lo:hi]))
-            if bottom_intensity <= 0:
-                continue
-
-            nav_point = extract_nav_point(row)
-            if nav_point is None:
-                skipped_no_nav += 1
-                continue
-            x, y, h = nav_point
-            results.append((x, y, h, bottom_intensity))
-        except Exception:
-            skipped_decode += 1
-            continue
-
-    if skipped_slow:
-        print(f"  Skipped {skipped_slow} downscan pings below speed threshold")
-    if skipped_decode:
-        print(f"  Skipped {skipped_decode} downscan pings with decode errors")
-    if skipped_no_nav:
-        print(f"  Skipped {skipped_no_nav} downscan pings with missing navigation")
-    if skipped_depth:
-        print(f"  Skipped {skipped_depth} downscan pings with invalid depth/range")
-    print(f"  Extracted {len(results)} nadir samples")
-    return results
-
-
-def match_downscan_levels(downscan_nadir, port_data, star_data):
-    """
-    Rescale downscan intensities so their median matches the combined
-    port+star median. Skips the match if either side is missing.
-    """
-    if not downscan_nadir:
-        return downscan_nadir
-
-    ds_vals = np.array([v for (_, _, _, v) in downscan_nadir], dtype=np.float64)
-    ds_vals = ds_vals[ds_vals > 0]
-    if len(ds_vals) == 0:
-        return downscan_nadir
-
-    target_parts = []
-    if port_data is not None:
-        pv = port_data[port_data > 0]
-        if pv.size:
-            target_parts.append(pv.astype(np.float64))
-    if star_data is not None:
-        sv = star_data[star_data > 0]
-        if sv.size:
-            target_parts.append(sv.astype(np.float64))
-    if not target_parts:
-        return downscan_nadir
-
-    ds_med = float(np.median(ds_vals))
-    target_med = float(np.median(np.concatenate(target_parts)))
-    if ds_med <= 0 or target_med <= 0:
-        return downscan_nadir
-
-    scale = target_med / ds_med
-    print(f"  Downscan level match: x{scale:.3f} (ds_med={ds_med:.1f}, target={target_med:.1f})")
-    return [(x, y, h, v * scale) for (x, y, h, v) in downscan_nadir]
-
-
-def paint_nadir_strip(intensity, ux, uy, head, strip_width_m, pixel_size,
-                      min_x, max_y, width, height, raster, raster_filled):
-    """
-    Paint a short perpendicular strip centered on (ux, uy) with uniform intensity.
-    Uses "first" overlap policy so already-painted sidescan pixels are preserved
-    and only the nadir gap gets filled.
-    """
-    if strip_width_m <= 0:
-        return
-
-    n_bins = max(2, int(strip_width_m / pixel_size) + 1)
-    half_w = strip_width_m / 2.0
-
-    # Perpendicular to heading; extend -half_w to +half_w
-    angle_rad = np.radians(head) + (np.pi / 2)
-    sin_a = np.sin(angle_rad)
-    cos_a = np.cos(angle_rad)
-
-    r_bins = np.linspace(-half_w, half_w, n_bins)
-    p_x = ux + r_bins * sin_a
-    p_y = uy + r_bins * cos_a
-
-    idx_x = ((p_x - min_x) / pixel_size).astype(np.int32)
-    idx_y = ((max_y - p_y) / pixel_size).astype(np.int32)
-
-    valid = (idx_x >= 0) & (idx_x < width) & (idx_y >= 0) & (idx_y < height)
-    if not np.any(valid):
-        return
-
-    pix_x = idx_x[valid]
-    pix_y = idx_y[valid]
-
-    flat_idx = pix_y.astype(np.int64) * width + pix_x.astype(np.int64)
-    _, keep_idx = np.unique(flat_idx, return_index=True)
-    pix_x = pix_x[keep_idx]
-    pix_y = pix_y[keep_idx]
-
-    writable = ~raster_filled[pix_y, pix_x]
-    if not np.any(writable):
-        return
-    pix_x = pix_x[writable]
-    pix_y = pix_y[writable]
-
-    raster[pix_y, pix_x] = intensity
-    raster_filled[pix_y, pix_x] = True
-
-
-def percentile_stretch(data, low_pct=2, high_pct=98):
-    """
-    Percentile-based contrast stretch to uint8.
-    Maps [low_percentile, high_percentile] -> [1, 255], with 0 reserved for nodata.
-    """
-    stretch_input = log_compress(data, LOG_COMPRESSION_SCALE) if APPLY_LOG_COMPRESSION else data
-    valid = stretch_input[stretch_input > 0]
-    if len(valid) == 0:
-        return np.zeros_like(stretch_input, dtype=np.uint8)
-
-    if FIXED_STRETCH_LO is not None and FIXED_STRETCH_HI is not None:
-        lo = FIXED_STRETCH_LO
-        hi = FIXED_STRETCH_HI
-    else:
-        lo = np.percentile(valid, low_pct)
-        hi = np.percentile(valid, high_pct)
-
-    if hi <= lo:
-        hi = lo + 1
-
-    stretched = (stretch_input - lo) / (hi - lo) * 254.0 + 1.0
-    stretched = np.where(stretch_input > 0, stretched, 0)
-    return np.clip(stretched, 0, 255).astype(np.uint8)
-
-
-def fill_raster_gaps(raster, passes=3):
-    """
-    Iteratively fill single-pixel gaps using the mean of non-zero neighbors.
-    Each pass fills gaps that have at least 3 of 8 neighbors with data,
-    so N passes can close gaps up to ~N pixels wide.
-    """
-    filled = raster.copy()
-    for _ in range(passes):
-        gaps = filled == 0
-        if not np.any(gaps):
-            break
-
-        # Compute neighborhood mean excluding zeros
-        neighbor_sum = uniform_filter(filled, size=3, mode='constant', cval=0.0)
-        neighbor_count = uniform_filter((filled > 0).astype(np.float32), size=3, mode='constant', cval=0.0)
-
-        # Fill where gap pixel has at least ~3 of 9 window cells with data
-        fillable = gaps & (neighbor_count >= 0.33)
-        safe_count = np.where(neighbor_count > 0, neighbor_count, 1.0)
-        neighbor_mean = neighbor_sum / safe_count
-
-        filled[fillable] = neighbor_mean[fillable]
-
+        a3 = 3.964e-4 - 1.146e-5 * t + 1.45e-7 * t * t - 6.5e-10 * t ** 3
+    p3 = 1.0 - 3.83e-5 * d + 4.9e-10 * d * d
+    return (boric + mgso4 + a3 * p3 * f * f) / 1000.0
+
+
+def _binned_median(bin_idx, values, n_bins, min_count=400):
+    """Median of `values` for each bin via a 2-D histogram; (median, count)."""
+    li = ((values - LEVEL_MIN_DB) / LEVEL_BIN_DB).astype(np.int64)
+    np.clip(li, 0, N_LEVEL_BINS - 1, out=li)
+    hist = np.bincount(bin_idx.astype(np.int64) * N_LEVEL_BINS + li,
+                       minlength=n_bins * N_LEVEL_BINS).reshape(n_bins, N_LEVEL_BINS)
+    cnt = hist.sum(axis=1)
+    cdf = np.cumsum(hist, axis=1)
+    med = np.full(n_bins, np.nan)
+    ok = cnt >= min_count
+    med[ok] = LEVEL_MIN_DB + LEVEL_BIN_DB * (np.argmax(cdf[ok] >= (cnt[ok, None] + 1) // 2, axis=1) + 0.5)
+    return med, cnt
+
+
+def _fill_and_smooth(curve, count, sigma_bins):
+    """Interpolate empty bins, hold the ends, and smooth."""
+    ok = np.isfinite(curve)
+    if ok.sum() == 0:
+        return np.zeros_like(curve)
+    grid = np.arange(curve.size)
+    filled = np.interp(grid, grid[ok], curve[ok])
+    if sigma_bins > 0:
+        filled = gaussian_filter1d(filled, sigma_bins, mode="nearest")
     return filled
 
 
-def paint_scan_line(line_data, ux, uy, head, side_sign, pixel_size,
-                    min_x, max_y, width, height, raster, raster_filled,
-                    overlap_policy="first"):
+class Radiometry:
+    """Range law + empirical angular response and range residual for one side."""
+
+    def __init__(self, alpha_db_m, n_range_bins):
+        self.alpha = float(alpha_db_m)
+        self.n_range_bins = int(n_range_bins)
+        self.B = np.zeros((1, N_ANGLE_BINS), dtype=np.float32)      # per table id
+        self.C = np.zeros((1, self.n_range_bins), dtype=np.float32)
+        self.D = [None]              # per table id: (altitude classes, angle) shape residual
+        self.D_alt = [None]          # per table id: class centre altitudes
+
+    def level_db(self, raw, r):
+        """Raw counts -> dB with the residual range law applied. r: slant range (m)."""
+        lev = raw.astype(np.float32)
+        lev *= np.float32(1.0 / COUNTS_PER_DB)
+        rr = np.maximum(r, 0.05)
+        lev += (RESIDUAL_SPREADING_DB * np.log10(rr) + 2.0 * self.alpha * rr).astype(np.float32)
+        return lev
+
+    def geometry(self, raw, r0, dr, alt, n_valid):
+        """Common per-sample geometry for a block of pings."""
+        n, ns = raw.shape
+        j = np.arange(ns, dtype=np.float32)[None, :]
+        r = r0[:, None].astype(np.float32) + (j + 0.5) * dr[:, None].astype(np.float32)
+        cosv = alt[:, None].astype(np.float32) / r
+        valid = (r >= (alt[:, None] + NADIR_MARGIN_M)) & (raw > 0) & (j < n_valid[:, None]) \
+            & (r >= BLANKING_M)
+        theta = np.degrees(np.arccos(np.clip(cosv, 0.0, 1.0)))
+        ti = np.minimum((theta * (1.0 / ANGLE_BIN_DEG)).astype(np.int32), N_ANGLE_BINS - 1)
+        ri = np.minimum((r * (1.0 / RANGE_BIN_M)).astype(np.int32), self.n_range_bins - 1)
+        return r, valid, ti, ri
+
+    def fit(self, wf, r0, dr, alt, n_valid, group, label):
+        """Fit B(angle) and C(range) for each acquisition group (range setting)."""
+        ids, counts = np.unique(group, return_counts=True)
+        order = np.argsort(-counts)
+        ids, counts = ids[order], counts[order]
+        self.table_of_group = {}
+        self.offset_of_group = {}
+        tables_b, tables_c, tables_d, tables_d_alt = [], [], [], []
+        main_tid = None
+        for gid, cnt in zip(ids, counts):
+            members = np.flatnonzero(group == gid)
+            if cnt < 400 and main_tid is not None:
+                # too few pings for an own table: reuse the main table plus a level offset
+                sel = members[::max(1, cnt // 200)]
+                raw = wf[sel]
+                r, valid, ti, ri = self.geometry(raw, r0[sel], dr[sel], alt[sel], n_valid[sel])
+                z = self.level_db(raw, r) - tables_b[main_tid][ti] - tables_c[main_tid][ri]
+                off = float(np.median(z[valid])) if valid.sum() > 500 else 0.0
+                self.table_of_group[int(gid)] = main_tid
+                self.offset_of_group[int(gid)] = off
+                continue
+            sel = members[::max(1, cnt // 8000)]
+            # altitude classes (equal ping counts) for the altitude-dependent shape term
+            n_cls = int(np.clip(cnt // 5000, 1, 8))      # >= ~1 km of track per class
+            edges = np.quantile(alt[sel], np.linspace(0.0, 1.0, n_cls + 1))
+            cls_of = np.clip(np.searchsorted(edges, alt[sel], side="right") - 1, 0, n_cls - 1)
+            lev_l, ti_l, ri_l, ci_l = [], [], [], []
+            for a in range(0, sel.size, 2000):
+                s = sel[a:a + 2000]
+                raw = wf[s]
+                r, valid, ti, ri = self.geometry(raw, r0[s], dr[s], alt[s], n_valid[s])
+                lev = self.level_db(raw, r)
+                lev_l.append(lev[valid])
+                ti_l.append(ti[valid].astype(np.int16))
+                ri_l.append(ri[valid].astype(np.int16))
+                ci_l.append(np.broadcast_to(cls_of[a:a + 2000, None].astype(np.int8), valid.shape)[valid])
+            lev = np.concatenate(lev_l)
+            ti = np.concatenate(ti_l)
+            ri = np.concatenate(ri_l)
+            ci = np.concatenate(ci_l)
+            del lev_l, ti_l, ri_l, ci_l
+            c_curve = np.zeros(self.n_range_bins)
+            b_curve = np.zeros(N_ANGLE_BINS)
+            n_iter = 3 if FIT_RANGE_RESIDUAL else 1
+            for it in range(n_iter):
+                med, cb = _binned_median(ti, lev - c_curve[ri].astype(np.float32), N_ANGLE_BINS)
+                b_curve = _fill_and_smooth(med, cb, 1.0)
+                if not FIT_RANGE_RESIDUAL:
+                    break
+                med, cc = _binned_median(ri, lev - b_curve[ti].astype(np.float32), self.n_range_bins)
+                c_curve = _fill_and_smooth(med, cc, 1.5 / RANGE_BIN_M)
+                wsum = cc.sum()
+                if wsum > 0:
+                    shift = float((c_curve * cc).sum() / wsum)
+                    c_curve -= shift
+            d_shape, d_alt = None, None
+            if not APPLY_ANGULAR_NORMALIZATION:
+                level = float(np.median(lev)) if lev.size else 0.0
+                b_curve = np.full(N_ANGLE_BINS, level)
+                c_curve = np.zeros(self.n_range_bins)
+            elif n_cls >= 2:
+                # What is left varies slowly with altitude (shallow water behaves a little
+                # differently). Remove only its *shape* across the swath per altitude class;
+                # each class keeps its mean level, so real depth-related contrast survives.
+                resid = lev - b_curve[ti].astype(np.float32) - c_curve[ri].astype(np.float32)
+                med, cd = _binned_median(ci.astype(np.int64) * N_ANGLE_BINS + ti, resid,
+                                         n_cls * N_ANGLE_BINS, min_count=40)
+                med = med.reshape(n_cls, N_ANGLE_BINS)
+                cd = cd.reshape(n_cls, N_ANGLE_BINS)
+                d_shape = np.zeros((n_cls, N_ANGLE_BINS), dtype=np.float32)
+                for k in range(n_cls):
+                    if np.isfinite(med[k]).sum() < 20:
+                        continue
+                    curve = _fill_and_smooth(med[k], cd[k], 2.0 / ANGLE_BIN_DEG)
+                    wk = cd[k].astype(np.float64)
+                    curve -= float((curve * wk).sum() / max(wk.sum(), 1.0))
+                    d_shape[k] = curve
+                d_alt = np.array([np.median(alt[sel][cls_of == k]) if np.any(cls_of == k)
+                                  else 0.5 * (edges[k] + edges[k + 1]) for k in range(n_cls)])
+            tid = len(tables_b)
+            tables_b.append(b_curve.astype(np.float32))
+            tables_c.append(c_curve.astype(np.float32))
+            tables_d.append(d_shape)
+            tables_d_alt.append(d_alt)
+            self.table_of_group[int(gid)] = tid
+            self.offset_of_group[int(gid)] = 0.0
+            if main_tid is None:
+                main_tid = tid
+            del lev, ti, ri, ci
+        self.B = np.stack(tables_b)
+        self.C = np.stack(tables_c)
+        self.D = tables_d
+        self.D_alt = tables_d_alt
+        self.tid = np.array([self.table_of_group[int(g)] for g in group], dtype=np.int32)
+        self.offset = np.array([self.offset_of_group[int(g)] for g in group], dtype=np.float32)
+        # plateau level used to judge how much signal is left at each angle
+        b0 = self.B[main_tid]
+        lo, hi = int(40 / ANGLE_BIN_DEG), int(65 / ANGLE_BIN_DEG)
+        self.plateau = float(np.median(b0[lo:hi]))
+        self.main_tid = main_tid
+        probe = (np.array([5, 10, 20, 30, 45, 60, 70, 80, 85]) / ANGLE_BIN_DEG).astype(int)
+        print(f"  {label} angular response (dB) at 5/10/20/30/45/60/70/80/85 deg: "
+              + " ".join(f"{v:.1f}" for v in b0[probe]))
+        if FIT_RANGE_RESIDUAL:
+            c0 = self.C[main_tid]
+            print(f"  {label} range residual: {c0.min():+.2f} .. {c0.max():+.2f} dB")
+        if self.D[main_tid] is not None:
+            d0 = self.D[main_tid][:, int(20 / ANGLE_BIN_DEG):]
+            print(f"  {label} altitude-dependent shape term: {d0.min():+.2f} .. {d0.max():+.2f} dB "
+                  f"({d0.shape[0]} altitude classes)")
+        if len(tables_b) > 1 or len(self.table_of_group) > 1:
+            print(f"  {label}: {len(self.table_of_group)} range settings, {len(tables_b)} response tables")
+
+    def normalize(self, raw, r0, dr, alt, n_valid, sl):
+        """Normalised backscatter (dB, NaN where invalid) for pings in slice `sl`."""
+        r, valid, ti, ri = self.geometry(raw, r0[sl], dr[sl], alt[sl], n_valid[sl])
+        z = self.level_db(raw, r)
+        tids = self.tid[sl]
+        tid = tids[:, None]
+        z -= self.B[tid, ti]
+        z -= self.C[tid, ri]
+        z -= self.offset[sl][:, None]
+        a = alt[sl]
+        for t_id in np.unique(tids):
+            d = self.D[t_id]
+            if d is None:
+                continue
+            rows = np.flatnonzero(tids == t_id)
+            centres = self.D_alt[t_id]
+            pos = np.clip(np.interp(a[rows], centres, np.arange(centres.size)), 0, centres.size - 1)
+            k0 = np.minimum(pos.astype(np.int64), centres.size - 2) if centres.size > 1 else pos.astype(np.int64)
+            frac = (pos - k0).astype(np.float32)[:, None]
+            k1 = np.minimum(k0 + 1, centres.size - 1)
+            t_rows = ti[rows]
+            z[rows] -= (1.0 - frac) * d[k0[:, None], t_rows] + frac * d[k1[:, None], t_rows]
+        z[~valid] = np.nan
+        return z
+
+
+def estimate_stripes(seg_mean, seg_len_m, window, min_extent_m):
+    """Per-ping level anomaly (dB) for every range segment, relative to neighbouring pings.
+
+    seg_mean: (pings, segments) mean normalised dB, NaN where a segment holds no seabed.
+
+    A stripe is something that (a) is short along track - it differs from the running
+    median of the surrounding pings - and (b) is wide across track - it survives a
+    running median across range. Seabed features narrower than `min_extent_m` across
+    track, or longer than half the window along track, therefore pass untouched;
+    gain steps, roll effects and pings that lost the bottom are captured.
     """
-    Paint a single scan line into the raster grid.
+    valid = np.isfinite(seg_mean)
+    n, n_seg = seg_mean.shape
+    rows = np.arange(n)
+    # carry the first valid segment inward so the water column does not disturb the filters
+    first = np.argmax(valid, axis=1)
+    first_val = np.where(valid[rows, first], seg_mean[rows, first], 0.0)
+    inner = np.arange(n_seg)[None, :] < first[:, None]
+    filled = np.where(inner, first_val[:, None], seg_mean)
+    filled = np.where(np.isfinite(filled), filled, 0.0).astype(np.float32)
 
-    Overlap policies:
-      "first" — keep earliest painted pixel.
-      "last"  — overwrite with newest painted pixel.
+    win = int(window) | 1
+    background = median_filter(filled, size=(win, 1), mode="nearest")
+    hp = filled - background
+
+    wr = int(round(2.0 * float(min_extent_m) / seg_len_m)) | 1
+    wr = max(3, min(wr, (n_seg - 1) | 1))
+    stripe = median_filter(hp, size=(1, wr), mode="nearest")
+    stripe = gaussian_filter1d(stripe, max(wr / 8.0, 0.7), axis=1, mode="nearest")
+    # shrink corrections that are within the estimation noise
+    noise = 1.4826 * float(np.median(np.abs(hp[valid]))) if valid.any() else 1.0
+    tau = 2.0 * 1.25 * noise / math.sqrt(wr)
+    stripe = stripe * stripe ** 2 / (stripe ** 2 + tau ** 2)
+    return np.clip(stripe, -18.0, 12.0).astype(np.float32)
+
+
+def transient_shadow_mask(g, has, box_bins, run_bins, drop_db):
+    """Ground-range runs that are much darker than the same range in the pings around them.
+
+    g: (pings, bins) linear intensity, has: validity. A bin is flagged when the level
+    averaged over `box_bins` of range lies `drop_db` below the median of the five pings
+    centred on it for at least `run_bins` in a row. Anything lasting three pings or more
+    moves that median and is therefore left alone.
     """
-    angle_rad = np.radians(head) + (np.pi / 2 * side_sign)
-    sin_a = np.sin(angle_rad)
-    cos_a = np.cos(angle_rad)
+    w = has.astype(np.float32)
+    num = uniform_filter1d((g * w).astype(np.float32), box_bins, axis=1, mode="nearest")
+    den = uniform_filter1d(w, box_bins, axis=1, mode="nearest")
+    ok = den > 0.5
+    z = np.where(ok, 10.0 * np.log10(np.maximum(num, 1e-6) / np.maximum(den, 1e-6)), 0.0)
+    med = median_filter(z, size=(5, 1), mode="nearest")
+    enough = uniform_filter1d(ok.astype(np.float32), 5, axis=0, mode="nearest") > 0.75
+    cand = (ok & enough & (z - med < -drop_db)).astype(np.uint8)
+    runs = minimum_filter1d(cand, run_bins, axis=1, mode="constant", cval=0)
+    # back to the full run, plus the ends blurred by the range average and the neighbouring
+    # ping on either side (a streak rarely starts and stops exactly on a ping boundary)
+    runs = maximum_filter1d(runs, run_bins + 2 * box_bins, axis=1, mode="constant", cval=0)
+    runs = maximum_filter1d(runs, 3, axis=0, mode="constant", cval=0)
+    return (runs > 0) & has
 
-    # Double sample density along the scan line to ensure no grid projection gaps
-    dense_len = len(line_data) * 2
-    if dense_len == 0:
+
+def lee_filter(g, has, win_pings, win_bins):
+    """Adaptive (Lee) speckle filter for linear intensity with locally estimated noise."""
+    size = (int(win_pings) | 1, int(win_bins) | 1)
+    w = has.astype(np.float32)
+    g32 = np.where(has, g, 0.0).astype(np.float32)
+    cnt = uniform_filter(w, size, mode="nearest")
+    mean = uniform_filter(g32, size, mode="nearest") / np.maximum(cnt, 1e-6)
+    msq = uniform_filter(g32 * g32, size, mode="nearest") / np.maximum(cnt, 1e-6)
+    var = np.maximum(msq - mean * mean, 0.0)
+    ci2 = var / np.maximum(mean * mean, 1e-12)
+    # speckle strength per ground-range bin: homogeneous seabed dominates the lower quantiles
+    masked = np.where(has & (cnt > 0.6), ci2, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)       # range bins without data are expected
+        cu2 = np.nanpercentile(masked, 35.0, axis=0)
+    ok = np.isfinite(cu2)
+    if ok.sum() < 3:
+        return g
+    cols = np.arange(cu2.size)
+    cu2 = np.interp(cols, cols[ok], cu2[ok])
+    cu2 = gaussian_filter1d(cu2, 6.0, mode="nearest")[None, :]
+    k = np.clip((1.0 - cu2 / np.maximum(ci2, 1e-12)) / (1.0 + cu2), 0.0, 1.0)
+    out = mean + k * (g32 - mean)
+    return np.where(has, out, 0.0)
+
+
+# =============================================================================
+# GRIDDING
+# =============================================================================
+
+class TileAccumulator:
+    """Sparse (tiled) accumulator of sum(w*I) and sum(w) on the output grid."""
+
+    def __init__(self, height, width):
+        self.height = int(height)
+        self.width = int(width)
+        self.tiles = {}
+
+    def add_window(self, row0, col0, num, den):
+        h, w = num.shape
+        for ty in range(row0 // TILE, (row0 + h - 1) // TILE + 1):
+            ra, rb = max(row0, ty * TILE), min(row0 + h, (ty + 1) * TILE)
+            for tx in range(col0 // TILE, (col0 + w - 1) // TILE + 1):
+                ca, cb = max(col0, tx * TILE), min(col0 + w, (tx + 1) * TILE)
+                d = den[ra - row0:rb - row0, ca - col0:cb - col0]
+                if not d.any():
+                    continue
+                tile = self.tiles.get((ty, tx))
+                if tile is None:
+                    tile = np.zeros((2, TILE, TILE), dtype=np.float32)
+                    self.tiles[(ty, tx)] = tile
+                rs = slice(ra - ty * TILE, rb - ty * TILE)
+                cs = slice(ca - tx * TILE, cb - tx * TILE)
+                tile[0, rs, cs] += num[ra - row0:rb - row0, ca - col0:cb - col0]
+                tile[1, rs, cs] += d
+
+    def read(self, row0, col0, h, w):
+        """(num, den) for an arbitrary window; zeros outside the data."""
+        num = np.zeros((h, w), dtype=np.float32)
+        den = np.zeros((h, w), dtype=np.float32)
+        any_data = False
+        for ty in range(max(row0, 0) // TILE, (row0 + h - 1) // TILE + 1):
+            ra, rb = max(row0, ty * TILE), min(row0 + h, (ty + 1) * TILE)
+            if rb <= ra:
+                continue
+            for tx in range(max(col0, 0) // TILE, (col0 + w - 1) // TILE + 1):
+                tile = self.tiles.get((ty, tx))
+                if tile is None:
+                    continue
+                ca, cb = max(col0, tx * TILE), min(col0 + w, (tx + 1) * TILE)
+                if cb <= ca:
+                    continue
+                rs = slice(ra - ty * TILE, rb - ty * TILE)
+                cs = slice(ca - tx * TILE, cb - tx * TILE)
+                num[ra - row0:rb - row0, ca - col0:cb - col0] = tile[0, rs, cs]
+                den[ra - row0:rb - row0, ca - col0:cb - col0] = tile[1, rs, cs]
+                any_data = True
+        return num, den, any_data
+
+    def memory_mb(self):
+        return len(self.tiles) * 2 * TILE * TILE * 4 / 1e6
+
+
+class Grid:
+    """Output raster geometry (north-up, square pixels)."""
+
+    def __init__(self, e_min, e_max, n_min, n_max, res, crs):
+        self.res = float(res)
+        self.e0 = math.floor(e_min / res) * res
+        self.n0 = math.ceil(n_max / res) * res
+        self.width = int(math.ceil((e_max - self.e0) / res)) + 1
+        self.height = int(math.ceil((self.n0 - n_min) / res)) + 1
+        self.crs = crs
+        self.transform = from_origin(self.e0, self.n0, res, res)
+
+
+def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, first, k_sub, y_c, area):
+    """Rasterise the quads between consecutive pings `first` and `first + 1`.
+
+    Each quad is sampled k_sub times along track (bilinear in both value and
+    position), so the grid is filled without holes and without a separate
+    gap-filling pass.
+    """
+    t = (np.arange(k_sub, dtype=np.float64) + 0.5) / k_sub
+    nxt = first + 1
+    eb = pe[first][:, None] + t[None, :] * (pe[nxt] - pe[first])[:, None]
+    nb = pn[first][:, None] + t[None, :] * (pn[nxt] - pn[first])[:, None]
+    uxs = ux[first][:, None] + t[None, :] * (ux[nxt] - ux[first])[:, None]
+    uys = uy[first][:, None] + t[None, :] * (uy[nxt] - uy[first])[:, None]
+    e = eb.reshape(-1, 1) + uxs.reshape(-1, 1) * y_c[None, :]
+    n = nb.reshape(-1, 1) + uys.reshape(-1, 1) * y_c[None, :]
+    col = np.floor((e - grid.e0) * (1.0 / grid.res)).astype(np.int64)
+    row = np.floor((grid.n0 - n) * (1.0 / grid.res)).astype(np.int64)
+    t32 = t.astype(np.float32)[None, :, None]
+    a = area[:, None, :] / k_sub
+    wv = ((1.0 - t32) * w[first][:, None, :] + t32 * w[nxt][:, None, :]) * a
+    gv = ((1.0 - t32) * wg[first][:, None, :] + t32 * wg[nxt][:, None, :]) * a
+    wv = wv.reshape(-1)
+    gv = gv.reshape(-1)
+    row = row.reshape(-1)
+    col = col.reshape(-1)
+    keep = (wv > 0) & (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
+    if not keep.any():
         return
-    dense_idx = np.linspace(0, len(line_data) - 1, dense_len)
-    dense_data = np.interp(dense_idx, np.arange(len(line_data)), line_data)
+    row, col, wv, gv = row[keep], col[keep], wv[keep], gv[keep]
+    r0, c0 = int(row.min()), int(col.min())
+    h, wd = int(row.max()) - r0 + 1, int(col.max()) - c0 + 1
+    lin = (row - r0) * wd + (col - c0)
+    num = np.bincount(lin, weights=gv, minlength=h * wd).reshape(h, wd).astype(np.float32)
+    den = np.bincount(lin, weights=wv, minlength=h * wd).reshape(h, wd).astype(np.float32)
+    acc.add_window(r0, c0, num, den)
 
-    r_bins = dense_idx * pixel_size
-    p_x = ux + r_bins * sin_a
-    p_y = uy + r_bins * cos_a
 
-    idx_x = ((p_x - min_x) / pixel_size).astype(np.int32)
-    idx_y = ((max_y - p_y) / pixel_size).astype(np.int32)
+def _runs(sorted_idx):
+    """Split a sorted index array into contiguous (start, stop) runs."""
+    if sorted_idx.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(sorted_idx) > 1) + 1
+    starts = np.concatenate([[0], breaks])
+    stops = np.concatenate([breaks, [sorted_idx.size]])
+    return [(int(sorted_idx[s]), int(sorted_idx[e - 1]) + 1) for s, e in zip(starts, stops)]
 
-    valid = (idx_x >= 0) & (idx_x < width) & (idx_y >= 0) & (idx_y < height) & (dense_data > 0)
-    if not np.any(valid):
+
+def splat_single(acc, grid, pe, pn, ux, uy, wg, w, rows, y_c, area):
+    """Rasterise individual pings (no neighbour to interpolate to)."""
+    e = pe[rows][:, None] + ux[rows][:, None] * y_c[None, :]
+    n = pn[rows][:, None] + uy[rows][:, None] * y_c[None, :]
+    col = np.floor((e - grid.e0) / grid.res).astype(np.int64).reshape(-1)
+    row = np.floor((grid.n0 - n) / grid.res).astype(np.int64).reshape(-1)
+    wv = (w[rows] * area).reshape(-1)
+    gv = (wg[rows] * area).reshape(-1)
+    keep = (wv > 0) & (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
+    if not keep.any():
         return
+    row, col, wv, gv = row[keep], col[keep], wv[keep], gv[keep]
+    r0, c0 = int(row.min()), int(col.min())
+    h, wd = int(row.max()) - r0 + 1, int(col.max()) - c0 + 1
+    lin = (row - r0) * wd + (col - c0)
+    num = np.bincount(lin, weights=gv, minlength=h * wd).reshape(h, wd).astype(np.float32)
+    den = np.bincount(lin, weights=wv, minlength=h * wd).reshape(h, wd).astype(np.float32)
+    acc.add_window(r0, c0, num, den)
 
-    pix_x = idx_x[valid]
-    pix_y = idx_y[valid]
-    pix_vals = dense_data[valid]
-    flat_idx = pix_y.astype(np.int64) * width + pix_x.astype(np.int64)
 
-    if overlap_policy == "first":
-        _, keep_idx = np.unique(flat_idx, return_index=True)
-    elif overlap_policy == "last":
-        _, rev_idx = np.unique(flat_idx[::-1], return_index=True)
-        keep_idx = (len(flat_idx) - 1) - rev_idx
+# =============================================================================
+# ONE SIDE
+# =============================================================================
+
+def prepare_side(mm, rec, depths, track, chan_id, side_name, range_override, range_scale):
+    """Collect per-ping geometry and navigation for one sidescan channel."""
+    idx = np.flatnonzero((rec["state"] == 2) & (rec["chan"] == chan_id) & (rec["n_samples"] > 0))
+    n_total = idx.size
+    t = rec["tms"][idx] / 1000.0
+    ns = rec["n_samples"][idx].astype(np.int64)
+    first = depths["first_m"][idx]
+    last = depths["last_m"][idx]
+    first = np.where(np.isfinite(first), first, 0.0)
+    if range_override is not None:
+        last = np.full(n_total, float(range_override))
+        first = np.zeros(n_total)
+    elif not np.any(np.isfinite(last) & (last > first)):
+        if MAX_RANGE_FALLBACK is None:
+            raise ValueError(f"{side_name}: no sample range in file; set MAX_RANGE_FALLBACK")
+        last = np.full(n_total, float(MAX_RANGE_FALLBACK))
+        first = np.zeros(n_total)
+    range_ok = np.isfinite(last) & (last > first)
+    first = first * range_scale
+    last = np.where(range_ok, last, np.nan) * range_scale
+    dr = (last - first) / np.maximum(ns, 1)
+    nav = track.at(t)
+    return {
+        "idx": idx, "t": t, "ns": ns, "r0": first, "dr": dr, "max_range": last,
+        "range_ok": range_ok, "nav": nav, "depth": depths["depth_m"][idx],
+        "temp": rec["temp"][idx], "n_total": n_total,
+        "group_key": np.stack([ns, np.round(first * 1000).astype(np.int64),
+                               np.round(np.nan_to_num(last) * 1000).astype(np.int64)], axis=1),
+    }
+
+
+def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, res,
+                 alpha, report):
+    """Radiometric + geometric processing of one side.
+
+    Returns the ground-range waterfall (weighted intensity and weight per ping and
+    ground-range bin) together with the navigation needed to place it on the map.
+    """
+    t_start = time.time()
+    nav = side["nav"]
+    alt_all, depth_fraction = clean_altitude(side["depth"], np.nanmedian(side["max_range"]))
+    source = ALTITUDE_SOURCE.lower()
+    use_sidescan_alt = source == "sidescan" or (source == "auto" and depth_fraction < 0.5)
+    alt_ok = np.isfinite(alt_all) | use_sidescan_alt
+
+    keep = nav["valid"] & (nav["speed"] >= MIN_SPEED_MS) & side["range_ok"] & alt_ok
+    n_slow = int((nav["valid"] & (nav["speed"] < MIN_SPEED_MS)).sum())
+    if keep.sum() < 20:
+        print(f"  {side_name}: not enough usable pings ({int(keep.sum())}); side skipped")
+        return None
+    sel = np.flatnonzero(keep)
+    wf, good = load_samples(mm, rec, side["idx"][sel], side_name)
+    if not good.all():
+        wf = wf[good]
+        sel = sel[good]
+    n = sel.size
+    r0 = side["r0"][sel]
+    dr = side["dr"][sel]
+    ns = side["ns"][sel]
+    max_range = side["max_range"][sel]
+    t = side["t"][sel]
+    pe, pn = nav["e"][sel], nav["n"][sel]
+    heading = nav["heading"][sel]
+    curvature = nav["curvature"][sel]
+    print(f"  {side_name}: {n} of {side['n_total']} pings used "
+          f"({n_slow} below {MIN_SPEED_MS} m/s, {side['n_total'] - n - n_slow} other)")
+
+    # ---- altitude -----------------------------------------------------------
+    alt_note = "recorded bottom depth"
+    if use_sidescan_alt:
+        alt = altitude_from_sidescan(wf, r0, dr, max_range)
+        alt_note = "tracked from sidescan first return"
     else:
-        raise ValueError(f"Unsupported overlap policy: {overlap_policy}")
+        alt = alt_all[sel].copy()
+        alt_offset = 0.0
+        if ALTITUDE_OFFSET_M is not None:
+            alt_offset = float(ALTITUDE_OFFSET_M)
+            alt_note += f" {alt_offset:+.2f} m (configured)"
+        elif source == "auto":
+            med, mad, cnt = altitude_offset_from_sidescan(wf, r0, dr, alt)
+            report[f"{side_name.lower()}_first_return_minus_depth_m"] = round(med, 3)
+            if cnt and abs(med) > 0.08 and mad < 0.15:
+                alt_offset = med
+                alt_note += f" {alt_offset:+.2f} m (matched to sidescan first return)"
+            else:
+                alt_note += f" (first return agrees within {abs(med) * 100:.0f} cm)"
+        alt = alt + alt_offset
+    alt = np.clip(alt, 0.2, None)
+    print(f"  {side_name} altitude: {alt_note}; {np.min(alt):.2f}-{np.max(alt):.2f} m, "
+          f"median {np.median(alt):.2f} m")
 
-    pix_x = pix_x[keep_idx]
-    pix_y = pix_y[keep_idx]
-    pix_vals = pix_vals[keep_idx]
+    # ---- radiometric model ----------------------------------------------------
+    n_range_bins = int(math.ceil(float(np.max(max_range)) / RANGE_BIN_M)) + 2
+    rad = Radiometry(alpha, n_range_bins)
+    _, group = np.unique(side["group_key"][sel], axis=0, return_inverse=True)
+    group = np.asarray(group).reshape(-1)
+    rad.fit(wf, r0, dr, alt, ns, group, side_name)
 
-    if overlap_policy == "first":
-        writable = ~raster_filled[pix_y, pix_x]
-        if not np.any(writable):
-            return
-        pix_x = pix_x[writable]
-        pix_y = pix_y[writable]
-        pix_vals = pix_vals[writable]
+    # ---- stripes: per-ping level anomalies by range segment ----------------------
+    width = wf.shape[1]
+    n_seg = int(min(64, max(8, width // 16)))
+    seg_len = width // n_seg
+    seg_len_m = seg_len * float(np.median(dr))
+    stripe = np.zeros((n, n_seg), dtype=np.float32)
+    if APPLY_DESTRIPE and n > 2 * DESTRIPE_WINDOW:
+        seg_mean = np.full((n, n_seg), np.nan, dtype=np.float32)
+        for a in _progress(range(0, n, 4000), f"  {side_name} stripe analysis"):
+            sl = slice(a, min(n, a + 4000))
+            z = rad.normalize(wf[sl], r0, dr, alt, ns, sl)
+            np.clip(z, -15.0, 12.0, out=z)
+            z = z[:, :n_seg * seg_len].reshape(z.shape[0], n_seg, seg_len)
+            cnt = np.isfinite(z).sum(axis=2)
+            with np.errstate(invalid="ignore"):
+                m = np.nansum(z, axis=2) / np.maximum(cnt, 1)
+            m[cnt < max(4, seg_len // 4)] = np.nan
+            seg_mean[sl] = m
+        stripe = estimate_stripes(seg_mean, seg_len_m, DESTRIPE_WINDOW, DESTRIPE_MIN_EXTENT_M)
+        del seg_mean
+    # sample -> segment interpolation (same for every ping)
+    seg_pos = np.clip((np.arange(width) + 0.5) / seg_len - 0.5, 0.0, n_seg - 1.0)
+    seg_k0 = np.minimum(seg_pos.astype(np.int64), n_seg - 2)
+    seg_w = (seg_pos - seg_k0).astype(np.float32)[None, :]
+    drop_db = max(float(DROPOUT_DB), 0.5)
+    trust_all = 1.0 / (1.0 + (stripe / drop_db) ** 4)
+    stripe_rms = float(np.sqrt(np.mean(stripe.astype(np.float64) ** 2)))
+    dropout_pct = 100.0 * float(np.mean(trust_all < 0.5))
+    print(f"  {side_name} stripes: rms {stripe_rms:.2f} dB; "
+          f"{dropout_pct:.1f}% of the swath flagged as signal dropout")
+    del trust_all
 
-    raster[pix_y, pix_x] = pix_vals
-    raster_filled[pix_y, pix_x] = True
+    # ---- ground-range geometry ---------------------------------------------------
+    dy = GROUND_BIN_FRACTION * res
+    max_ground = float(np.sqrt(np.maximum(np.max(max_range) ** 2 - np.min(alt) ** 2, 1.0)))
+    if SWATH_LIMIT_M is not None:
+        max_ground = min(max_ground, float(SWATH_LIMIT_M))
+    nb = int(math.ceil(max_ground / dy))
+    y_lo = (np.arange(nb) * dy)[None, :]
+    y_hi = y_lo + dy
+    y_c = (np.arange(nb) + 0.5) * dy
 
+    hdg = heading + math.radians(heading_offset_deg)
+    # unit vector pointing to this side (starboard = +, port = -)
+    ux = sign * np.cos(hdg)
+    uy = -sign * np.sin(hdg)
 
-def save_geotiff(data, nav_data, side_sign, pixel_size, filename,
-                 raster_crs=None, transformer=None):
-    """
-    Projects waterfall strips into a georeferenced raster.
-    Uses interpolated gap filling while preserving the chosen overlap policy.
-    """
-    if data is None or not nav_data:
-        return
-    print(f"  Mapping to {filename}...")
+    step = np.hypot(np.diff(pe), np.diff(pn))
+    dt_ping = np.diff(t)
+    med_dt = float(np.median(dt_ping)) if n > 1 else 0.1
+    med_step = float(np.median(step)) if n > 1 else 0.2
+    # pings i and i+1 are joined unless there is a gap in the recording
+    joined = (dt_ping < max(4.0 * med_dt, 0.5)) & (step <= MAX_FILL_DISTANCE)
 
-    # Project nav_data if transformer provided (geographic -> UTM)
-    if transformer is not None:
-        projected_nav = []
-        for x_lon, y_lat, head in nav_data:
-            px, py = transformer.transform(x_lon, y_lat)
-            projected_nav.append((px, py, head))
-        nav_data = projected_nav
+    bw = ALONG_TRACK_BEAMWIDTH_DEG
+    if bw is None:
+        bw = chan_info.get("beamwidth_along_deg") or 1.5
+        if not (0.1 <= bw <= 10.0):
+            bw = 1.5
+    bw_rad = math.radians(bw)
+    nadir_ramp = max(float(NADIR_WEIGHT_ANGLE_DEG), 1.0)
+    b_main = rad.B[rad.main_tid].astype(np.float64)
+    power = float(OVERLAP_SHARPNESS)
+    lo_db, hi_db = CLIP_DB
+    lee_bins = max(3, int(round(SPECKLE_WINDOW_M / dy)))
+    max_sigma = CHUNK_HALO / 3.5
 
-    all_x = [n[0] for n in nav_data]
-    all_y = [n[1] for n in nav_data]
-    if not all_x:
-        return
+    def smooth_along(arr, sig):
+        """Gaussian along track with a different sigma per ground-range bin (in bands)."""
+        out = arr.copy()
+        band = np.where(sig < 0.3, -1,
+                        np.round(np.log(np.maximum(sig, 0.3)) / math.log(1.25)).astype(int))
+        for bid in np.unique(band):
+            if bid < 0:
+                continue
+            cols = np.flatnonzero(band == bid)
+            for c0, c1 in _runs(cols):
+                out[:, c0:c1] = gaussian_filter1d(arr[:, c0:c1], float(np.mean(sig[c0:c1])),
+                                                  axis=0, mode="nearest", truncate=3.0)
+        return out
 
-    buffer = 20
-    min_x, max_x = min(all_x) - buffer, max(all_x) + buffer
-    min_y, max_y = min(all_y) - buffer, max(all_y) + buffer
+    shadow_box = max(3, int(round(min(0.75, 0.5 * TRANSIENT_MIN_LENGTH_M) / dy)))
+    shadow_run = max(3, int(round(TRANSIENT_MIN_LENGTH_M / dy)) - shadow_box // 2 * 2)
+    n_shadow = n_bins = 0
+    wg_all = np.zeros((n, nb), dtype=np.float32)
+    wm_all = np.zeros((n, nb), dtype=np.float32)
+    for a in _progress(range(0, n, PROCESS_CHUNK), f"  {side_name} processing"):
+        b = min(n, a + PROCESS_CHUNK)
+        lo, hi = max(0, a - CHUNK_HALO), min(n, b + CHUNK_HALO)
+        sl = slice(lo, hi)
+        m = hi - lo
+        z = rad.normalize(wf[sl], r0, dr, alt, ns, sl)
+        st = stripe[sl]
+        s_full = st[:, seg_k0] * (1.0 - seg_w) + st[:, seg_k0 + 1] * seg_w     # (pings, samples)
+        if APPLY_DESTRIPE:
+            z -= s_full
+        np.clip(z, lo_db, hi_db, out=z)
+        valid = np.isfinite(z)
+        inten = np.where(valid, np.power(10.0, z * 0.1, dtype=np.float32), 0.0).astype(np.float64)
+        del z
 
-    width = int((max_x - min_x) / pixel_size)
-    height = int((max_y - min_y) / pixel_size)
+        # ---- slant range -> ground range (box average / linear interpolation) ----
+        ci = np.zeros((m, width + 1))
+        cv = np.zeros((m, width + 1))
+        np.cumsum(inten, axis=1, out=ci[:, 1:])
+        np.cumsum(valid, axis=1, out=cv[:, 1:])
+        h2 = (alt[sl] ** 2)[:, None]
+        inv_dr = (1.0 / dr[sl])[:, None]
+        r0c = r0[sl][:, None]
+        ua = (np.sqrt(y_lo ** 2 + h2) - r0c) * inv_dr
+        ub = (np.sqrt(y_hi ** 2 + h2) - r0c) * inv_dr
+        mid = 0.5 * (ua + ub)
+        narrow = (ub - ua) < 1.0
+        ua = np.where(narrow, mid - 0.5, ua)
+        ub = np.where(narrow, mid + 0.5, ub)
+        lim = ns[sl][:, None].astype(np.float64)
+        ua = np.clip(ua, 0.0, lim)
+        ub = np.clip(ub, 0.0, lim)
 
-    raster = np.zeros((height, width), dtype=np.float32)
-    raster_filled = np.zeros((height, width), dtype=bool)
+        def integ(cum, src, u):
+            k = np.minimum(u.astype(np.int64), width - 1)
+            return np.take_along_axis(cum, k, axis=1) + (u - k) * np.take_along_axis(src, k, axis=1)
 
-    print(f"  Grid: {width} x {height} pixels")
+        vsum = integ(cv, valid, ub) - integ(cv, valid, ua)
+        isum = integ(ci, inten, ub) - integ(ci, inten, ua)
+        del ci, cv, inten
+        has = vsum > 0.3
+        g = np.where(has, isum / np.maximum(vsum, 1e-6), 0.0)
+        mid_idx = np.clip(mid.astype(np.int64), 0, width - 1)
+        s_bin = np.take_along_axis(s_full, mid_idx, axis=1)               # stripe level per ground bin
+        trust = 1.0 / (1.0 + (s_bin / drop_db) ** 4) if APPLY_DESTRIPE else np.ones_like(g)
+        # share of every bin that is rebuilt from the pings around it
+        rebuild = 1.0 - trust if FILL_DROPOUTS else np.zeros_like(g)
+        del s_full, vsum, isum
+        if FILL_TRANSIENT_SHADOWS and m > 6:
+            shadow = transient_shadow_mask(g, has, shadow_box, shadow_run, float(TRANSIENT_DB))
+            trust = np.where(shadow, 0.0, trust)
+            rebuild = np.where(shadow, 1.0, rebuild)
+            n_shadow += int(shadow[a - lo:b - lo].sum())
+            n_bins += int(has[a - lo:b - lo].sum())
+            del shadow
 
-    for i, (ux, uy, head) in enumerate(tqdm(nav_data, desc="Georeferencing")):
-        if i >= len(data):
-            break
-        line_data = data[i].astype(np.float32)
+        # ---- nadir: extend the first valid bins inward to the track line ----------
+        first_valid = np.argmax(has, axis=1)
+        rows = np.arange(m)
+        any_valid = has[rows, first_valid]
+        if NADIR_FILL:
+            take = np.minimum(first_valid[:, None] + np.arange(3)[None, :], nb - 1)
+            tv = np.take_along_axis(has, take, axis=1)
+            fill_val = (np.take_along_axis(g, take, axis=1) * tv).sum(axis=1) / np.maximum(tv.sum(axis=1), 1)
+            inner = (np.arange(nb)[None, :] < first_valid[:, None]) & any_valid[:, None]
+            g = np.where(inner, fill_val[:, None], g)
+            trust = np.where(inner, trust[rows, first_valid][:, None], trust)
+            rebuild = np.where(inner, rebuild[rows, first_valid][:, None], rebuild)
+            has = has | inner
+        wq = has * trust
 
-        # Paint current ping
-        paint_scan_line(line_data, ux, uy, head, side_sign, pixel_size,
-                        min_x, max_y, width, height, raster, raster_filled,
-                        overlap_policy=OVERLAP_POLICY)
-
-        # Interpolated gap filling between adjacent pings
-        if FILL_GAPS and i > 0:
-            prev_ux, prev_uy, prev_head = nav_data[i - 1]
-            ping_dist = np.sqrt((ux - prev_ux) ** 2 + (uy - prev_uy) ** 2)
-
-            if 0 < ping_dist <= MAX_FILL_DISTANCE:
-                n_fills = max(1, int(np.ceil(ping_dist / pixel_size)))
-                prev_data = data[i - 1].astype(np.float32)
-
-                # Ensure both lines are same length for interpolation
-                max_len = max(len(prev_data), len(line_data))
-                if len(prev_data) < max_len:
-                    prev_data = np.pad(prev_data, (0, max_len - len(prev_data)))
-                if len(line_data) < max_len:
-                    line_data = np.pad(line_data, (0, max_len - len(line_data)))
-
-                for k in range(1, n_fills):
-                    t = k / n_fills
-                    interp_x = prev_ux + t * (ux - prev_ux)
-                    interp_y = prev_uy + t * (uy - prev_uy)
-                    interp_head = circular_lerp(prev_head, head, t)
-                    # Use nearest ping's data (avoids intensity blending artifacts)
-                    fill_data = line_data if t >= 0.5 else prev_data
-
-                    paint_scan_line(fill_data, interp_x, interp_y, interp_head,
-                                    side_sign, pixel_size,
-                                    min_x, max_y, width, height, raster, raster_filled,
-                                    overlap_policy=OVERLAP_POLICY)
-
-    # Fill remaining single-pixel gaps from scan line divergence at far range
-    if GAP_FILL_PASSES > 0:
-        raster = fill_raster_gaps(raster, GAP_FILL_PASSES)
-
-    # Percentile contrast stretch to uint8
-    output = percentile_stretch(raster, STRETCH_LOW_PCT, STRETCH_HIGH_PCT)
-
-    transform = from_origin(min_x, max_y, pixel_size, pixel_size)
-
-    with rasterio.open(
-        filename, 'w',
-        driver='GTiff',
-        height=height,
-        width=width,
-        count=1,
-        dtype=rasterio.uint8,
-        crs=raster_crs,
-        transform=transform,
-        nodata=0,
-        compress='lzw'
-    ) as dst:
-        dst.write(output, 1)
-
-
-def save_merged_geotiff(port_data, port_nav, star_data, star_nav,
-                        pixel_size, filename, raster_crs=None, transformer=None,
-                        downscan_nadir=None):
-    """
-    Merges port and starboard into a single georeferenced mosaic.
-    Overlap is resolved by the configured paint policy instead of blending layers.
-    If downscan_nadir is supplied, bottom-return intensities are painted as
-    narrow along-track strips into the remaining nadir gap (gap-only, never
-    overwrites sidescan pixels).
-    """
-    if port_data is None and star_data is None:
-        return
-    print(f"  Mapping merged mosaic to {filename}...")
-
-    # Project all nav data
-    def project_nav(nav):
-        if nav is None or transformer is None:
-            return nav
-        return [(transformer.transform(x, y)[0], transformer.transform(x, y)[1], h)
-                for x, y, h in nav]
-
-    p_nav = project_nav(port_nav) if port_nav else []
-    s_nav = project_nav(star_nav) if star_nav else []
-
-    # Combined bounding box
-    all_x = [n[0] for n in p_nav] + [n[0] for n in s_nav]
-    all_y = [n[1] for n in p_nav] + [n[1] for n in s_nav]
-    if not all_x:
-        return
-
-    buffer = 20
-    min_x, max_x = min(all_x) - buffer, max(all_x) + buffer
-    min_y, max_y = min(all_y) - buffer, max(all_y) + buffer
-
-    width = int((max_x - min_x) / pixel_size)
-    height = int((max_y - min_y) / pixel_size)
-
-    raster = np.zeros((height, width), dtype=np.float32)
-    raster_filled = np.zeros((height, width), dtype=bool)
-
-    print(f"  Grid: {width} x {height} pixels")
-
-    # Paint both sides into the same grid
-    for side_data, side_nav, side_sign, side_name in [
-        (port_data, p_nav, -1, "Port"),
-        (star_data, s_nav, 1, "Starboard")
-    ]:
-        if side_data is None or not side_nav:
-            continue
-
-        for i, (ux, uy, head) in enumerate(tqdm(side_nav, desc=f"Merging {side_name}")):
-            if i >= len(side_data):
-                break
-            line_data = side_data[i].astype(np.float32)
-
-            paint_scan_line(line_data, ux, uy, head, side_sign, pixel_size,
-                            min_x, max_y, width, height, raster, raster_filled,
-                            overlap_policy=OVERLAP_POLICY)
-
-            # Interpolated gap fill
-            if FILL_GAPS and i > 0:
-                prev_ux, prev_uy, prev_head = side_nav[i - 1]
-                ping_dist = np.sqrt((ux - prev_ux) ** 2 + (uy - prev_uy) ** 2)
-
-                if 0 < ping_dist <= MAX_FILL_DISTANCE:
-                    n_fills = max(1, int(np.ceil(ping_dist / pixel_size)))
-                    prev_data = side_data[i - 1].astype(np.float32)
-
-                    max_len = max(len(prev_data), len(line_data))
-                    if len(prev_data) < max_len:
-                        prev_data = np.pad(prev_data, (0, max_len - len(prev_data)))
-                    if len(line_data) < max_len:
-                        line_data = np.pad(line_data, (0, max_len - len(line_data)))
-
-                    for k in range(1, n_fills):
-                        t = k / n_fills
-                        interp_x = prev_ux + t * (ux - prev_ux)
-                        interp_y = prev_uy + t * (uy - prev_uy)
-                        interp_head = circular_lerp(prev_head, head, t)
-                        fill_data = line_data if t >= 0.5 else prev_data
-
-                        paint_scan_line(fill_data, interp_x, interp_y, interp_head,
-                                        side_sign, pixel_size,
-                                        min_x, max_y, width, height, raster, raster_filled,
-                                        overlap_policy=OVERLAP_POLICY)
-
-    # Downscan nadir fill: paint bottom-return intensity along the boat track
-    # into gaps only (raster_filled blocks overwrite of real sidescan data).
-    if downscan_nadir:
-        print("  Painting downscan nadir fill...")
-        if transformer is not None:
-            ds_proj = []
-            for x, y, h, v in downscan_nadir:
-                px, py = transformer.transform(x, y)
-                ds_proj.append((px, py, h, v))
+        # ---- along-track averaging: beam footprint, plus the strip under the boat ----
+        spacing = max(float(np.median(step[lo:hi - 1])) if hi - lo > 2 else med_step, 0.02)
+        alt_med = float(np.median(alt[sl]))
+        sig = MULTILOOK_FACTOR * bw_rad * np.sqrt(y_c ** 2 + alt_med ** 2) / spacing / 2.355
+        y_first = float(np.median(y_c[first_valid[any_valid]])) if any_valid.any() else 0.0
+        if NADIR_SMOOTH_M > 0 and y_first > 0:
+            taper = np.clip(1.0 - (y_c - y_first) / (1.5 * y_first), 0.0, 1.0)
+            sig = np.maximum(sig, taper * NADIR_SMOOTH_M / spacing / 2.355)
+        sig = np.minimum(sig, max_sigma)
+        if m > 4 and np.any(sig >= 0.3):
+            gw = smooth_along(g * wq, sig)
+            ws = smooth_along(wq, sig)
+            ok = has & (ws > 0.02)
+            g = np.where(ok, gw / np.maximum(ws, 1e-6), g)
+            del gw
         else:
-            ds_proj = list(downscan_nadir)
+            ws = wq.copy()
+        # ---- rebuild samples that lost signal from the surrounding pings --------------
+        if m > 8 and rebuild.any():
+            wide = np.minimum(np.maximum(3.0 * sig, 4.0), max_sigma)
+            gw = smooth_along(g * wq, wide)
+            ww = smooth_along(wq, wide)
+            bg_ok = has & (ww > 0.05)
+            blend = np.where(bg_ok, rebuild, 0.0)
+            g = (1.0 - blend) * g + blend * np.where(bg_ok, gw / np.maximum(ww, 1e-6), 0.0)
+            del gw, ww
+        if APPLY_SPECKLE_FILTER:
+            g = lee_filter(g, has, SPECKLE_WINDOW_PINGS, lee_bins)
 
-        prev = None
-        for entry in tqdm(ds_proj, desc="Downscan nadir"):
-            ux, uy, head, intensity = entry
-            paint_nadir_strip(intensity, ux, uy, head,
-                              DOWNSCAN_STRIP_WIDTH_M, pixel_size,
-                              min_x, max_y, width, height, raster, raster_filled)
+        # ---- mosaic weight: geometry x signal quality x turn compression ------------------
+        theta = np.degrees(np.arctan2(y_c[None, :], alt[sl][:, None]))
+        q = np.clip(theta / nadir_ramp, 0.03, 1.0)
+        q = q * q * (3.0 - 2.0 * q)                                   # smoothstep
+        ti = np.minimum((theta / ANGLE_BIN_DEG).astype(np.int64), N_ANGLE_BINS - 1)
+        q *= np.power(10.0, np.minimum(b_main[ti] - rad.plateau, 0.0) / 20.0)
+        turn = 1.0 - sign * curvature[sl][:, None] * y_c[None, :]
+        q *= np.where(turn >= 1.0, 1.0 / np.maximum(turn, 1.0), np.clip(turn, 0.0, 1.0))
+        q *= np.clip(np.minimum(ws, trust), 0.02, 1.0)
+        wm = np.where(has, np.power(np.maximum(q, 1e-4), power), 0.0)
+        wm[turn < 0.05] = 0.0
+        core = slice(a - lo, b - lo)
+        wg_all[a:b] = (wm * g)[core]
+        wm_all[a:b] = wm[core]
+    del wf
+    report[f"{side_name.lower()}"] = {
+        "channel_id": chan_info["channel_id"],
+        "pings_used": int(n),
+        "pings_total": int(side["n_total"]),
+        "altitude_source": alt_note,
+        "altitude_median_m": round(float(np.median(alt)), 3),
+        "slant_range_m": round(float(np.median(max_range)), 3),
+        "sample_spacing_m": round(float(np.median(dr)), 5),
+        "along_track_beamwidth_deg": bw,
+        "median_ping_spacing_m": round(med_step, 3),
+        "stripe_rms_db": round(stripe_rms, 2),
+        "dropout_percent": round(dropout_pct, 2),
+        "transient_shadow_percent": round(100.0 * n_shadow / max(n_bins, 1), 3),
+        "seconds": round(time.time() - t_start, 1),
+    }
+    if FILL_TRANSIENT_SHADOWS:
+        print(f"  {side_name} transient shadows: {100.0 * n_shadow / max(n_bins, 1):.2f}% of the swath rebuilt")
+    print(f"  {side_name} processed in {time.time() - t_start:.0f} s")
+    return {
+        "name": side_name, "wg": wg_all, "wm": wm_all, "pe": pe, "pn": pn, "heading": heading,
+        "ux": ux, "uy": uy, "joined": joined, "y_c": y_c, "dy": dy, "med_step": med_step,
+        "alt_median": float(np.median(alt)),
+    }
 
-            # Along-track densification so the strip is continuous between pings
-            if prev is not None:
-                px, py, ph, pv = prev
-                dist = np.sqrt((ux - px) ** 2 + (uy - py) ** 2)
-                if 0 < dist <= MAX_FILL_DISTANCE:
-                    n_fills = max(1, int(np.ceil(dist / pixel_size)))
-                    for k in range(1, n_fills):
-                        t = k / n_fills
-                        ix = px + t * (ux - px)
-                        iy = py + t * (uy - py)
-                        ih = circular_lerp(ph, head, t)
-                        iv = pv + t * (intensity - pv)
-                        paint_nadir_strip(iv, ix, iy, ih,
-                                          DOWNSCAN_STRIP_WIDTH_M, pixel_size,
-                                          min_x, max_y, width, height, raster, raster_filled)
-            prev = entry
 
-    if GAP_FILL_PASSES > 0:
-        raster = fill_raster_gaps(raster, GAP_FILL_PASSES)
+def transducer_position(prod, forward_m, starboard_m):
+    """Map position of the transducer for every ping (GPS position + lever arm)."""
+    heading = prod["heading"]
+    te = prod["pe"] + forward_m * np.sin(heading) + starboard_m * np.cos(heading)
+    tn = prod["pn"] + forward_m * np.cos(heading) - starboard_m * np.sin(heading)
+    return te, tn
 
-    output = percentile_stretch(raster, STRETCH_LOW_PCT, STRETCH_HIGH_PCT)
 
-    transform = from_origin(min_x, max_y, pixel_size, pixel_size)
+def make_grid(products, forward_m, starboard_m, res, crs):
+    """Output grid that holds every side's swath."""
+    e_min = n_min = math.inf
+    e_max = n_max = -math.inf
+    for prod in products.values():
+        if prod is None:
+            continue
+        te, tn = transducer_position(prod, forward_m, starboard_m)
+        reach = float(prod["y_c"][-1]) + prod["dy"] + 1.0
+        e_min = min(e_min, float(te.min()) - reach)
+        e_max = max(e_max, float(te.max()) + reach)
+        n_min = min(n_min, float(tn.min()) - reach)
+        n_max = max(n_max, float(tn.max()) + reach)
+    return Grid(e_min, e_max, n_min, n_max, res, crs)
 
-    with rasterio.open(
-        filename, 'w',
-        driver='GTiff',
-        height=height,
-        width=width,
-        count=1,
-        dtype=rasterio.uint8,
-        crs=raster_crs,
-        transform=transform,
-        nodata=0,
-        compress='lzw'
-    ) as dst:
-        dst.write(output, 1)
 
+def splat_side(prod, grid, forward_m, starboard_m):
+    """Place one side's ground-range waterfall on the output grid."""
+    t_start = time.time()
+    res = grid.res
+    wg, wm, y_c, dy = prod["wg"], prod["wm"], prod["y_c"], prod["dy"]
+    ux, uy, joined = prod["ux"], prod["uy"], prod["joined"]
+    te, tn = transducer_position(prod, forward_m, starboard_m)
+    n = wg.shape[0]
+    lone_area = prod["med_step"] * dy / (res * res)
+    acc = TileAccumulator(grid.height, grid.width)
+    for a in _progress(range(0, n, PROCESS_CHUNK), f"  {prod['name']} gridding"):
+        b = min(n, a + PROCESS_CHUNK)
+        hi = min(n, b + 1)
+        sl = slice(a, hi)
+        pe_l, pn_l, ux_l, uy_l = te[sl], tn[sl], ux[sl], uy[sl]
+        wg_l, wm_l = wg[sl], wm[sl]
+        first_idx = np.arange(a, min(b, n - 1))
+        if first_idx.size:
+            de = (te[first_idx + 1] - te[first_idx])[:, None] + \
+                (ux[first_idx + 1] - ux[first_idx])[:, None] * y_c[None, :]
+            dn = (tn[first_idx + 1] - tn[first_idx])[:, None] + \
+                (uy[first_idx + 1] - uy[first_idx])[:, None] * y_c[None, :]
+            dist = np.hypot(de, dn)
+            dmax = dist.max(axis=1)
+            ok_pair = joined[first_idx] & (dmax <= MAX_FILL_DISTANCE)
+            k_need = np.clip(np.ceil(dmax / (GROUND_BIN_FRACTION * res)), 1, None).astype(int)
+            area = (dist * dy / (res * res)).astype(np.float32)
+            loc = first_idx - a
+            for kk in np.unique(k_need[ok_pair]):
+                pick = np.flatnonzero(ok_pair & (k_need == kk))
+                for s0 in range(0, pick.size, 256):
+                    p = pick[s0:s0 + 256]
+                    splat_pairs(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, loc[p], int(kk),
+                                y_c, area[p])
+            # isolated pings (recording gaps): draw them one nominal ping spacing wide
+            lone = np.flatnonzero(~ok_pair)
+            if lone.size:
+                splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, loc[lone], y_c, lone_area)
+        if b == n:
+            splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l,
+                         np.array([n - 1 - a]), y_c, lone_area)
+    print(f"  {prod['name']} gridded in {time.time() - t_start:.0f} s "
+          f"({len(acc.tiles)} tiles, {acc.memory_mb():.0f} MB)")
+    return acc
+
+
+# =============================================================================
+# GPS ANTENNA -> TRANSDUCER OFFSET
+# =============================================================================
+# A feature is recorded when the *transducer* is abeam of it, but the file stores the
+# position of the GPS antenna. Lines run in opposite directions therefore draw the same
+# feature twice, 2 x offset apart. Registering the lines run one way against the lines
+# run the other way measures that offset without knowing anything about the boat.
+#
+# Only overlaps seen with the same look direction are compared (e.g. the starboard side
+# of a northbound line with the port side of a southbound one): shadows then fall the
+# same way in both, and a crab angle (heading differing from course) cancels out.
+
+def _ncc_terms(a, mask_a, b, mask_b, k_rows, k_cols):
+    """Pieces of the masked zero-mean cross-correlation of two images for small shifts.
+
+    Returns (cov, var_a, var_b, count), each (2*k_rows+1, 2*k_cols+1); element
+    [dr+k_rows, dc+k_cols] compares a[x] with b[x + (dr, dc)] over pixels valid in both.
+    """
+    h, w = a.shape
+    shape = (sfft.next_fast_len(h + k_rows + 1, real=True),
+             sfft.next_fast_len(w + k_cols + 1, real=True))
+    rows = np.arange(-k_rows, k_rows + 1) % shape[0]
+    cols = np.arange(-k_cols, k_cols + 1) % shape[1]
+
+    def fwd(x):
+        return sfft.rfft2(x, s=shape, workers=-1)
+
+    def corr(fx, fy):
+        return sfft.irfft2(np.conj(fx) * fy, s=shape, workers=-1)[np.ix_(rows, cols)]
+
+    ma = mask_a.astype(np.float64)
+    mb = mask_b.astype(np.float64)
+    a = np.where(mask_a, a, 0.0).astype(np.float64)
+    b = np.where(mask_b, b, 0.0).astype(np.float64)
+    f_a, f_b, f_ma, f_mb = fwd(a), fwd(b), fwd(ma), fwd(mb)
+    cnt = np.maximum(np.round(corr(f_ma, f_mb)), 0.0)
+    safe = np.maximum(cnt, 1.0)
+    s_a = corr(f_a, f_mb)
+    s_b = corr(f_ma, f_b)
+    cov = corr(f_a, f_b) - s_a * s_b / safe
+    var_a = np.maximum(corr(fwd(a * a), f_mb) - s_a * s_a / safe, 0.0)
+    var_b = np.maximum(corr(f_ma, fwd(b * b)) - s_b * s_b / safe, 0.0)
+    return cov, var_a, var_b, cnt
+
+
+def _registration_peak(terms, min_count):
+    """Best shift from pooled correlation terms.
+
+    Returns None or (row_shift, col_shift, correlation, contrast, interior); the shifts
+    are sub-pixel, contrast compares the peak with the rest of its along-track profile.
+    """
+    cov = sum(t[0] for t in terms)
+    var_a = sum(t[1] for t in terms)
+    var_b = sum(t[2] for t in terms)
+    cnt = sum(t[3] for t in terms)
+    ok = cnt >= max(min_count, 0.3 * float(cnt.max()))
+    if not ok.any():
+        return None
+    c = np.where(ok, cov / np.sqrt(np.maximum(var_a * var_b, 1e-9)), -np.inf)
+    k_rows, k_cols = c.shape[0] // 2, c.shape[1] // 2
+    i, j = np.unravel_index(int(np.argmax(c)), c.shape)
+    interior = (2 <= i < c.shape[0] - 2) and (1 <= j < c.shape[1] - 1)
+
+    def vertex(y0, y1, y2):
+        curv = y0 - 2.0 * y1 + y2
+        if not np.isfinite(curv) or curv >= 0:
+            return 0.0
+        return float(np.clip(0.5 * (y0 - y2) / curv, -0.5, 0.5))
+
+    d_row = i - k_rows + (vertex(c[i - 1, j], c[i, j], c[i + 1, j]) if 0 < i < c.shape[0] - 1 else 0.0)
+    d_col = j - k_cols + (vertex(c[i, j - 1], c[i, j], c[i, j + 1]) if 0 < j < c.shape[1] - 1 else 0.0)
+    profile = c[:, j][ok[:, j]]
+    contrast = float(c[i, j] - profile.min()) if profile.size > 4 else 0.0
+    return d_row, d_col, float(c[i, j]), contrast, interior
+
+
+def estimate_transducer_offset(products):
+    """Measure where the transducer sits relative to the recorded GPS position.
+
+    Returns (forward_m, starboard_m, info); either value is None when it could not be
+    measured reliably (no lines run in opposite directions, featureless seabed, ...).
+    """
+    info = {"method": "registration of lines run in opposite directions"}
+    prods = [p for p in products.values() if p is not None]
+
+    def fail(reason):
+        info["status"] = reason
+        return None, None, info
+
+    if not prods:
+        return fail("no data")
+    hdg = np.concatenate([p["heading"] for p in prods])
+    # principal survey axis (headings folded modulo 180 degrees)
+    phi = 0.5 * math.atan2(float(np.sin(2.0 * hdg).sum()), float(np.cos(2.0 * hdg).sum()))
+    sphi, cphi = math.sin(phi), math.cos(phi)
+    cos_tol = math.cos(math.radians(OFFSET_HEADING_TOL_DEG))
+    info["survey_axis_deg"] = round(math.degrees(phi) % 180.0, 1)
+
+    # ---- working grids: rows along the survey axis, columns across it -------------------
+    # four images: (lines run along / against the axis) x (looking to +across / -across)
+    px = float(OFFSET_PIXEL_M)
+    parts = []
+    lo_s = lo_c = math.inf
+    hi_s = hi_c = -math.inf
+    n_dir = [0, 0]
+    for p in prods:
+        along = np.cos(p["heading"] - phi)
+        direction = np.where(along >= cos_tol, 0, np.where(along <= -cos_tol, 1, -1))
+        y = p["y_c"]
+        j0 = int(np.searchsorted(y, max(1.5 * p["alt_median"], 3.0)))   # clear of the nadir strip
+        kb = max(1, int(round(0.5 * px / p["dy"])))                     # range bins per half pixel
+        nblk = (y.size - j0) // kb
+        use = direction >= 0
+        if nblk < 4 or not use.any():
+            continue
+        yb = y[j0:j0 + nblk * kb].reshape(nblk, kb).mean(axis=1)
+        s0 = p["pe"] * sphi + p["pn"] * cphi
+        c0 = p["pe"] * cphi - p["pn"] * sphi
+        ds = p["ux"] * sphi + p["uy"] * cphi
+        dc = p["ux"] * cphi - p["uy"] * sphi
+        image = np.where(use, 2 * direction + (dc < 0), -1)
+        for yy in (yb[0], yb[-1]):
+            lo_s = min(lo_s, float((s0 + ds * yy)[use].min()))
+            hi_s = max(hi_s, float((s0 + ds * yy)[use].max()))
+            lo_c = min(lo_c, float((c0 + dc * yy)[use].min()))
+            hi_c = max(hi_c, float((c0 + dc * yy)[use].max()))
+        n_dir[0] += int((direction == 0).sum())
+        n_dir[1] += int((direction == 1).sum())
+        parts.append((p, image, j0, kb, nblk, yb, s0, c0, ds, dc))
+    if not parts or min(n_dir) < 200:
+        return fail("the survey has no lines run in opposite directions")
+    px = max(px, math.sqrt(max(hi_s - lo_s, px) * max(hi_c - lo_c, px) / OFFSET_MAX_PIXELS))
+    height = int(math.ceil((hi_s - lo_s) / px)) + 1
+    width = int(math.ceil((hi_c - lo_c) / px)) + 1
+    num = np.zeros((4, height * width))
+    den = np.zeros((4, height * width))
+    for p, image, j0, kb, nblk, yb, s0, c0, ds, dc in parts:
+        j1 = j0 + nblk * kb
+        n = image.size
+        for a in range(0, n, 16384):
+            sl = slice(a, min(n, a + 16384))
+            img_sel = image[sl]
+            if not (img_sel >= 0).any():
+                continue
+            wm = p["wm"][sl, j0:j1]
+            ok = wm > 0
+            g = np.where(ok, p["wg"][sl, j0:j1] / np.where(ok, wm, 1.0), 0.0)
+            m = g.shape[0]
+            g_blk = g.reshape(m, nblk, kb).sum(axis=2, dtype=np.float64)
+            n_blk = ok.reshape(m, nblk, kb).sum(axis=2)
+            row = np.floor((s0[sl, None] + ds[sl, None] * yb[None, :] - lo_s) / px).astype(np.int64)
+            col = np.floor((c0[sl, None] + dc[sl, None] * yb[None, :] - lo_c) / px).astype(np.int64)
+            flat = np.clip(row, 0, height - 1) * width + np.clip(col, 0, width - 1)
+            for k in range(4):
+                pick = img_sel == k
+                if not pick.any():
+                    continue
+                f = flat[pick].ravel()
+                base, top = int(f.min()), int(f.max()) + 1
+                num[k, base:top] += np.bincount(f - base, weights=g_blk[pick].ravel())
+                den[k, base:top] += np.bincount(f - base, weights=n_blk[pick].ravel())
+    num = num.reshape(4, height, width)
+    den = den.reshape(4, height, width)
+
+    # ---- band-passed dB images --------------------------------------------------------------
+    first = parts[0][0]
+    nominal = (px / max(first["med_step"], 0.02)) * (px / first["dy"])
+    mask = den >= max(4.0, 0.2 * nominal)
+    sig_lo = max(OFFSET_SMOOTH_M / px, 0.5)
+    sig_hi = OFFSET_HIGHPASS_M / px
+    band = np.zeros((4, height, width), dtype=np.float32)
+    for k in range(4):
+        m = mask[k].astype(np.float32)
+        db = np.where(mask[k], 10.0 * np.log10(np.maximum(num[k], 1e-9) / np.maximum(den[k], 1.0)),
+                      0.0).astype(np.float32)
+        fine = gaussian_filter(db, sig_lo) / np.maximum(gaussian_filter(m, sig_lo), 1e-3)
+        fine = np.where(mask[k], fine, 0.0)
+        coarse = gaussian_filter(fine, sig_hi) / np.maximum(gaussian_filter(m, sig_hi), 1e-3)
+        band[k] = np.where(mask[k], np.clip(fine - coarse, -8.0, 8.0), 0.0)
+    del num, den
+    looks = ((0, 2), (1, 3))                          # same look direction, opposite travel
+    both = (mask[0] & mask[2]) | (mask[1] & mask[3])
+    overlap_m2 = float(both.sum()) * px * px
+    info.update({"pixel_m": round(px, 3), "overlap_m2": round(overlap_m2, 0)})
+    if overlap_m2 < OFFSET_MIN_OVERLAP_M2:
+        return fail("lines run in opposite directions do not overlap enough")
+
+    # ---- registration ---------------------------------------------------------------------------
+    k_rows = int(math.ceil(2.0 * OFFSET_MAX_M / px)) + 2
+    k_cols = int(math.ceil(2.0 * OFFSET_MAX_ACROSS_M / px)) + 1
+    min_px = OFFSET_MIN_OVERLAP_M2 / (px * px)
+
+    def register(row_lo, row_hi, min_count):
+        terms = []
+        for ia, ib in looks:
+            m_a = mask[ia].copy()
+            m_a[:row_lo] = False
+            m_a[row_hi:] = False
+            terms.append(_ncc_terms(band[ia], m_a, band[ib], mask[ib], k_rows, k_cols))
+        return _registration_peak(terms, min_count)
+
+    peak = register(0, height, 0.5 * min_px)
+    if peak is None:
+        return fail("lines run in opposite directions do not overlap enough")
+    d_row, d_col, c_max, contrast, interior = peak
+    forward = 0.5 * d_row * px
+    starboard = 0.5 * d_col * px
+    info.update({"forward_estimate_m": round(forward, 2), "starboard_estimate_m": round(starboard, 2),
+                 "correlation": round(c_max, 3), "contrast": round(contrast, 3)})
+    if c_max < OFFSET_MIN_CORRELATION:
+        return fail(f"the two sets of lines do not correlate (peak {c_max:.2f}); featureless seabed?")
+    if not interior or contrast < 0.5 * c_max:
+        return fail("no distinct correlation peak inside the search range")
+
+    # the two halves of the survey (split along its axis) must tell the same story
+    cum = both.sum(axis=1).cumsum()
+    mid = int(np.searchsorted(cum, 0.5 * cum[-1]))
+    halves = [register(0, mid, 0.15 * min_px), register(mid, height, 0.15 * min_px)]
+    if any(h is None for h in halves):
+        return fail("offset could not be confirmed on both halves of the survey")
+    half_fwd = [round(0.5 * h[0] * px, 2) for h in halves]
+    half_stb = [round(0.5 * h[1] * px, 2) for h in halves]
+    info.update({"half_forward_m": half_fwd, "half_starboard_m": half_stb})
+    if max(abs(h - forward) for h in half_fwd) > OFFSET_HALF_TOLERANCE_M:
+        return fail(f"halves of the survey disagree ({half_fwd[0]:+.1f} / {half_fwd[1]:+.1f} m)")
+    info["status"] = "ok"
+    if max(abs(h - starboard) for h in half_stb) > OFFSET_HALF_TOLERANCE_ACROSS_M:
+        info["status"] = "ok (sideways offset not consistent, 0 used)"
+        starboard = None
+    return forward, starboard, info
+
+
+# =============================================================================
+# OUTPUT
+# =============================================================================
+
+MIN_WEIGHT = 1e-18
+
+
+def mosaic_block_db(accs, row0, col0, h, w, halo=0):
+    """Backscatter (dB, NaN = no data) of a grid window from one or more accumulators."""
+    sig = float(MOSAIC_SMOOTH_SIGMA_PX)
+    pad = max(int(halo), int(math.ceil(3 * sig)) if sig > 0 else 0)
+    num = np.zeros((h + 2 * pad, w + 2 * pad), dtype=np.float32)
+    den = np.zeros_like(num)
+    any_data = False
+    for acc in accs:
+        if acc is None:
+            continue
+        a, d, has = acc.read(row0 - pad, col0 - pad, h + 2 * pad, w + 2 * pad)
+        if has:
+            num += a
+            den += d
+            any_data = True
+    if not any_data:
+        return None
+    covered = den > MIN_WEIGHT
+    if sig > 0:
+        num = gaussian_filter(num, sig, mode="constant")
+        den = gaussian_filter(den, sig, mode="constant")
+    out = np.full(num.shape, np.nan, dtype=np.float32)
+    good = covered & (den > MIN_WEIGHT) & (num > 0)
+    out[good] = 10.0 * np.log10(num[good] / den[good])
+    extra = pad - int(halo)
+    if extra > 0:
+        out = out[extra:-extra, extra:-extra]
+    return out
+
+
+def iter_blocks(grid):
+    for r in range(0, grid.height, BLOCK):
+        for c in range(0, grid.width, BLOCK):
+            yield r, c, min(BLOCK, grid.height - r), min(BLOCK, grid.width - c)
+
+
+def occupied_blocks(grid, accs):
+    """Blocks of the output grid touched by any accumulator tile."""
+    per = BLOCK // TILE
+    keys = set()
+    for acc in accs:
+        if acc is not None:
+            keys.update((ty // per, tx // per) for ty, tx in acc.tiles)
+    return [(r, c, h, w) for r, c, h, w in iter_blocks(grid) if (r // BLOCK, c // BLOCK) in keys]
+
+
+def compute_stretch(grid, accs):
+    """dB limits for the 8-bit output from the mosaic's percentiles."""
+    edges = np.arange(-60.0, 60.0001, 0.05)
+    hist = np.zeros(edges.size - 1, dtype=np.int64)
+    for r, c, h, w in occupied_blocks(grid, accs):
+        db = mosaic_block_db(accs, r, c, h, w)
+        if db is None:
+            continue
+        v = db[np.isfinite(db)]
+        if v.size:
+            hist += np.histogram(np.clip(v, -59.99, 59.99), bins=edges)[0]
+    total = hist.sum()
+    if total == 0:
+        return -10.0, 10.0, 0
+    cdf = np.cumsum(hist) / total
+    lo = float(edges[np.searchsorted(cdf, STRETCH_LOW_PCT / 100.0)])
+    hi = float(edges[min(np.searchsorted(cdf, STRETCH_HIGH_PCT / 100.0) + 1, edges.size - 1)])
+    if hi - lo < 1.0:
+        hi = lo + 1.0
+    return lo, hi, int(total)
+
+
+def to_uint8(values, lo, hi):
+    out = np.zeros(values.shape, dtype=np.uint8)
+    ok = np.isfinite(values)
+    scaled = (values[ok] - lo) * (254.0 / (hi - lo)) + 1.0
+    out[ok] = np.clip(np.rint(scaled), 1, 255).astype(np.uint8)
+    return out
+
+
+def _open_geotiff(path, grid):
+    return rasterio.open(
+        path, "w", driver="GTiff", height=grid.height, width=grid.width, count=1,
+        dtype="uint8", crs=grid.crs, transform=grid.transform, nodata=0,
+        compress="lzw", predictor=2, tiled=True, blockxsize=BLOCK, blockysize=BLOCK,
+        BIGTIFF="IF_SAFER")
+
+
+def _add_overviews(path, grid):
+    if not BUILD_OVERVIEWS:
+        return
+    levels = []
+    f = 2
+    while max(grid.width, grid.height) / f >= 256 and f <= 256:
+        levels.append(f)
+        f *= 2
+    if not levels:
+        return
+    with rasterio.Env(COMPRESS_OVERVIEW="LZW", PREDICTOR_OVERVIEW="2"):
+        with rasterio.open(path, "r+") as dst:
+            dst.build_overviews(levels, Resampling.average)
+            dst.update_tags(ns="rio_overview", resampling="average")
+
+
+def write_intensity(path, grid, accs, lo, hi, description):
+    blocks = occupied_blocks(grid, accs)
+    with _open_geotiff(path, grid) as dst:
+        for r, c, h, w in _progress(blocks, f"  Writing {os.path.basename(path)}"):
+            db = mosaic_block_db(accs, r, c, h, w)
+            if db is None:
+                continue
+            dst.write(to_uint8(db, lo, hi), 1, window=Window(c, r, w, h))
+        dst.update_tags(
+            SOURCE=description, STRETCH_LO_DB=f"{lo:.2f}", STRETCH_HI_DB=f"{hi:.2f}",
+            UNITS="relative backscatter, linear in dB (1..255), 0 = nodata")
+    _add_overviews(path, grid)
+    print(f"  Wrote {path}")
+
+
+def texture_block(accs, r, c, h, w, radius):
+    """Local standard deviation (dB) of the speckle-suppressed mosaic."""
+    pre = float(TEXTURE_PRESMOOTH_PX)
+    halo = radius + int(math.ceil(3 * pre)) + 1
+    db = mosaic_block_db(accs, r, c, h, w, halo=halo)
+    if db is None:
+        return None
+    valid = np.isfinite(db)
+    if not valid.any():
+        return None
+    v = valid.astype(np.float32)
+    x = np.where(valid, db, 0.0).astype(np.float32)
+    if pre > 0:
+        sv = gaussian_filter(v, pre, mode="constant")
+        x = gaussian_filter(x, pre, mode="constant") / np.maximum(sv, 1e-3)
+        x[~valid] = 0.0
+    size = 2 * radius + 1
+    cnt = uniform_filter(v, size, mode="constant")
+    mean = uniform_filter(x * v, size, mode="constant") / np.maximum(cnt, 1e-6)
+    msq = uniform_filter(x * x * v, size, mode="constant") / np.maximum(cnt, 1e-6)
+    std = np.sqrt(np.maximum(msq - mean * mean, 0.0))
+    std[(cnt < 0.5) | ~valid] = np.nan
+    return std[halo:-halo, halo:-halo]
+
+
+def write_texture(path, grid, accs):
+    radius = max(1, int(round(0.5 * TEXTURE_WINDOW_M / grid.res)))
+    blocks = occupied_blocks(grid, accs)
+    stored = {}
+    edges = np.arange(0.0, 20.0001, 0.01)
+    hist = np.zeros(edges.size - 1, dtype=np.int64)
+    for r, c, h, w in _progress(blocks, "  Texture analysis"):
+        tex = texture_block(accs, r, c, h, w, radius)
+        if tex is None or not np.isfinite(tex).any():
+            continue
+        stored[(r, c, h, w)] = tex.astype(np.float16)
+        v = tex[np.isfinite(tex)]
+        hist += np.histogram(np.clip(v, 0.0, 19.99), bins=edges)[0]
+    total = hist.sum()
+    if total == 0:
+        print("  Texture: no data")
+        return None
+    cdf = np.cumsum(hist) / total
+    lo = float(edges[np.searchsorted(cdf, STRETCH_LOW_PCT / 100.0)])
+    hi = float(edges[min(np.searchsorted(cdf, STRETCH_HIGH_PCT / 100.0) + 1, edges.size - 1)])
+    if hi - lo < 0.1:
+        hi = lo + 0.1
+    with _open_geotiff(path, grid) as dst:
+        for (r, c, h, w), tex in stored.items():
+            dst.write(to_uint8(tex.astype(np.float32), lo, hi), 1, window=Window(c, r, w, h))
+        dst.update_tags(
+            SOURCE="local standard deviation of backscatter (dB)",
+            WINDOW_M=f"{(2 * radius + 1) * grid.res:.2f}",
+            STRETCH_LO_DB=f"{lo:.2f}", STRETCH_HI_DB=f"{hi:.2f}",
+            UNITS="std-dev of dB (1..255), 0 = nodata; high = rough / patchy, low = smooth")
+    _add_overviews(path, grid)
+    print(f"  Wrote {path}")
+    return lo, hi
+
+
+def write_metadata_csv(meta_dir, rec, depths, header, track, transformer, epsg, channels,
+                       port_id, star_id):
+    """Per-ping metadata in the layout the companion scripts expect."""
+    import pandas as pd
+
+    ping = np.flatnonzero((rec["state"] == 2) & (rec["dsize"] > 0))
+    lat = rec["lat_i"][ping] * MAP_UNIT_TO_DEG
+    lon = rec["lon_i"][ping] * MAP_UNIT_TO_DEG
+    has = rec["has_pos"][ping] & ~((rec["lat_i"][ping] == 0) & (rec["lon_i"][ping] == 0))
+    lat = np.where(has, lat, np.nan)
+    lon = np.where(has, lon, np.nan)
+    e = np.full(ping.size, np.nan)
+    n = np.full(ping.size, np.nan)
+    if has.any():
+        e[has], n[has] = transformer.transform(lon[has], lat[has])
+    t = rec["tms"][ping] / 1000.0
+    nav = track.at(t)
+    start = header.get("recorded_utc")
+    ns = rec["n_samples"][ping]
+    first = depths["first_m"][ping]
+    last = depths["last_m"][ping]
+    df = pd.DataFrame({
+        "index": rec["off"][ping],
+        "channel_id": rec["chan"][ping],
+        "beam": rec["beam"][ping],
+        "sequence_cnt": rec["seq"][ping],
+        "time_s": np.round(t, 3),
+        "lat": lat, "lon": lon, "e": np.round(e, 3), "n": np.round(n, 3),
+        "utm_zone": epsg % 100,
+        "inst_dep_m": np.round(depths["depth_m"][ping], 3),
+        "drawn_dep_m": np.round(depths["drawn_m"][ping], 3),
+        "min_range": np.round(first, 3),
+        "max_range": np.round(last, 3),
+        "ping_cnt": ns,
+        "pixM": np.where(ns > 0, (last - first) / np.maximum(ns, 1), np.nan),
+        "gain": rec["gain"][ping],
+        "tempC": np.round(rec["temp"][ping], 3),
+        "interrogation_id": rec["iid"][ping],
+        "smooth_e": np.round(nav["e"], 3),
+        "smooth_n": np.round(nav["n"], 3),
+        "instr_heading": np.round(np.degrees(nav["heading"]) % 360.0, 2),
+        "speed_ms": np.round(nav["speed"], 3),
+        "son_offset": rec["son_off"][ping],
+    })
+    if start is not None:
+        stamp = pd.to_datetime(start.replace(tzinfo=None)) + pd.to_timedelta(t, unit="s")
+        df.insert(5, "date", stamp.strftime("%Y-%m-%d"))
+        df.insert(6, "time", stamp.strftime("%H:%M:%S.%f"))
+    os.makedirs(meta_dir, exist_ok=True)
+    all_path = os.path.join(meta_dir, "All-Garmin-Sonar-MetaData.csv")
+    df.to_csv(all_path, index=False)
+    for cid, name in ((port_id, "B002_ss_port_meta.csv"), (star_id, "B003_ss_star_meta.csv")):
+        if cid is not None:
+            df[df["channel_id"] == cid].to_csv(os.path.join(meta_dir, name), index=False)
+    dat = {
+        "magic_number": RSD_HEADER_MAGIC,
+        "format_version": header.get("format_version"),
+        "channel_count": header.get("channel_count"),
+        "unit_software_version": header.get("unit_software_version"),
+        "unit_id_type": header.get("unit_id"),
+        "unit_product_number": header.get("unit_product_number"),
+        "date_time_of_recording": header.get("recording_gdate"),
+        "recorded_utc": start.strftime("%Y-%m-%d %H:%M:%S") if start is not None else None,
+    }
+    pd.DataFrame([dat]).to_csv(os.path.join(meta_dir, "DAT_meta.csv"), index=False)
+    pd.DataFrame(list(channels.values())).to_csv(os.path.join(meta_dir, "channels.csv"), index=False)
+    print(f"  Wrote {all_path} ({len(df)} records)")
+
+
+# =============================================================================
+# DRIVER
+# =============================================================================
 
 def process_single_rsd(file_path):
+    """Process one RSD file; returns the dict that is also saved as mosaic_report.json."""
     global RSD_FILE, RSD_BASENAME, RSD_PARENT_DIR, OUTPUT_BASE_DIR, META_DIR, OUTPUT_DIR, ALL_META_FILE
-    
+
+    t_all = time.time()
     RSD_FILE = file_path
     RSD_BASENAME = os.path.splitext(os.path.basename(RSD_FILE))[0]
-    RSD_PARENT_DIR = os.path.dirname(RSD_FILE)
+    RSD_PARENT_DIR = os.path.dirname(os.path.abspath(RSD_FILE))
     OUTPUT_BASE_DIR = os.path.join(RSD_PARENT_DIR, f"garmin_output_{RSD_BASENAME}")
     META_DIR = os.path.join(OUTPUT_BASE_DIR, "meta")
     OUTPUT_DIR = os.path.join(OUTPUT_BASE_DIR, "processed")
     ALL_META_FILE = os.path.join(META_DIR, "All-Garmin-Sonar-MetaData.csv")
-    
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     print("=" * 60)
     print(f"Processing RSD: {RSD_BASENAME}")
     print("=" * 60)
-    print(f"  Resolution:  {OUTPUT_RESOLUTION * 100:.0f} cm/pixel")
-    print(f"  TVG:         {APPLY_TVG} (spreading={TVG_SPREADING_DB} dB, absorption={ABSORPTION_COEFF} dB/m)")
-    print(f"  Despeckle:   {APPLY_DESPECKLE} ({DESPECKLE_SIZE}x{DESPECKLE_SIZE} median)")
-    print(f"  Lee filter:  {APPLY_LEE_FILTER} ({LEE_WINDOW_SIZE}x{LEE_WINDOW_SIZE})")
-    print(f"  Texture:     {TEXTURE_WINDOW_SIZE}px window (~{TEXTURE_WINDOW_SIZE * OUTPUT_RESOLUTION:.2f}m)")
-    print(f"  Nadir mask:  {NADIR_MASK_BINS} bins ({NADIR_MASK_BINS * OUTPUT_RESOLUTION:.2f}m)")
-    print(f"  Nadir depth: factor={NADIR_ALTITUDE_FACTOR}")
-    print(f"  Gap fill:    {FILL_GAPS} (interpolation, max {MAX_FILL_DISTANCE}m)")
-    print(f"  Overlap:     {OVERLAP_POLICY}")
-    print(f"  Min speed:   {MIN_SPEED_MS} m/s")
-    if FIXED_STRETCH_LO is not None:
-        print(f"  Stretch:     FIXED LO={FIXED_STRETCH_LO}, HI={FIXED_STRETCH_HI}")
-    else:
-        print(f"  Stretch:     DYNAMIC {STRETCH_LOW_PCT}-{STRETCH_HIGH_PCT} percentile")
-    print(f"  Log comp:    {APPLY_LOG_COMPRESSION} (scale={LOG_COMPRESSION_SCALE})")
-    print(f"  Row balance: {APPLY_ROW_BALANCE}")
-    print()
+    report = {"file": os.path.basename(RSD_FILE), "resolution_m": OUTPUT_RESOLUTION}
 
-    # Ensure metadata exists
-    print("Checking metadata files...")
-    if not ensure_metadata_exists(RSD_FILE, META_DIR):
-        print(f"\nFailed to generate or find metadata files for {RSD_BASENAME}. Skipping.")
-        return
-    print()
-
-    print("Loading metadata...")
-    ss_port = pd.read_csv(os.path.join(META_DIR, "B002_ss_port_meta.csv"))
-    ss_star = pd.read_csv(os.path.join(META_DIR, "B003_ss_star_meta.csv"))
-
-    # Resolve port/star channels. Pingverter's B002/B003 split is unreliable
-    # on some RSDs, so prefer per-ping `port_star_id` from the master metadata.
-    if os.path.exists(ALL_META_FILE):
-        all_meta = pd.read_csv(ALL_META_FILE)
-        channel_vals = pd.to_numeric(all_meta.get('channel_id'), errors='coerce')
-
-        port_cid = PORT_CHANNEL_OVERRIDE_ID
-        star_cid = STAR_CHANNEL_OVERRIDE_ID
-
-        if AUTO_DETECT_SIDE_CHANNELS and (port_cid is None or star_cid is None):
-            detected_port, detected_star = detect_side_channels(all_meta)
-            if port_cid is None:
-                port_cid = detected_port
-            if star_cid is None:
-                star_cid = detected_star
-            if detected_port is not None or detected_star is not None:
-                print(f"  Auto-detected sidescan channels from port_star_id: "
-                      f"port={detected_port}, starboard={detected_star}")
-
-        if port_cid is not None and star_cid is not None and port_cid == star_cid:
-            print(f"  WARNING: port and starboard resolved to the same channel "
-                  f"({port_cid}); falling back to pingverter B002/B003 split.")
-        else:
-            if port_cid is not None:
-                ss_port_alt = all_meta[channel_vals == float(port_cid)].copy().reset_index(drop=True)
-                if len(ss_port_alt) > 0:
-                    ss_port = ss_port_alt
-                    print(f"  Port source: channel_id={port_cid} from All-Garmin-Sonar-MetaData.csv ({len(ss_port_alt)} rows)")
-                else:
-                    print(f"  WARNING: port channel {port_cid} had no rows; using default B002 metadata")
-            if star_cid is not None:
-                ss_star_alt = all_meta[channel_vals == float(star_cid)].copy().reset_index(drop=True)
-                if len(ss_star_alt) > 0:
-                    ss_star = ss_star_alt
-                    print(f"  Star source: channel_id={star_cid} from All-Garmin-Sonar-MetaData.csv ({len(ss_star_alt)} rows)")
-                else:
-                    print(f"  WARNING: starboard channel {star_cid} had no rows; using default B003 metadata")
-
-    # Detect coordinate type and auto-determine UTM CRS
-    coord_type = 'projected'
-    output_crs = None
-    transformer = None
-    cols = ss_port.columns
-
-    if 'lon' in cols and 'lat' in cols:
-        coord_type = 'geographic'
-        all_lats = pd.concat([ss_port['lat'], ss_star['lat']]).dropna()
-        all_lons = pd.concat([ss_port['lon'], ss_star['lon']]).dropna()
-        epsg = determine_utm_epsg(all_lats.values, all_lons.values)
-        output_crs = CRS.from_epsg(epsg)
-        transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
-        print(f"  Coordinate type: Geographic (lat/lon)")
-        print(f"  Auto-detected UTM zone: EPSG:{epsg}")
-    elif 'utm_zone' in cols:
+    with open(RSD_FILE, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            zone = int(ss_port['utm_zone'].iloc[0])
-            output_crs = CRS.from_epsg(32600 + zone)
-            coord_type = 'projected'
-            print(f"  Coordinate type: Projected (UTM zone {zone})")
-        except Exception:
-            output_crs = None
-            print(f"  Coordinate type: Projected (unknown CRS)")
+            return _process(mm, report, t_all)
+        finally:
+            mm.close()
+
+
+def _process(mm, report, t_all):
+    # ---- decode the file ------------------------------------------------------
+    header = read_rsd_header(mm)
+    rec = scan_rsd_records(mm)
+    depths = decode_depths(rec)
+    channels = summarize_channels(rec, header)
+    n_ping = int((rec["state"] == 2).sum())
+    recorded = header.get("recorded_utc")
+    print(f"  Unit product {header.get('unit_product_number')}, software "
+          f"{header.get('unit_software_version')}, recorded "
+          f"{recorded.strftime('%Y-%m-%d %H:%M:%S UTC') if recorded else 'unknown'}")
+    print(f"  {n_ping} sonar records, {len(channels)} channels"
+          + (f", {rec['n_resync']} resync events (damaged data skipped)" if rec["n_resync"] else ""))
+    if header.get("header_crc_ok") is False:
+        print("  WARNING: file header CRC mismatch")
+    if not depths["zigzag"]:
+        print(f"  NOTE: depth fields look unsigned in this file (odd fraction {depths['odd_fraction']:.2f})")
+    for cid in sorted(channels):
+        c = channels[cid]
+        f0, f1 = c.get("start_freq_hz"), c.get("end_freq_hz")
+        freq = f"{f0 / 1000:.0f}-{f1 / 1000:.0f} kHz" if f0 and f1 else "freq n/a"
+        print(f"    channel {cid}: {c['beam_name']:<19s} {c['pings']:>7d} pings, {freq}, "
+              f"{c['median_samples']} samples")
+    port_id, star_id = select_side_channels(channels)
+    if port_id is None and star_id is None:
+        raise ValueError("no sidescan channels identified in this file; if one of the channels listed "
+                         "above is sidescan, set PORT_CHANNEL_OVERRIDE_ID / STAR_CHANNEL_OVERRIDE_ID")
+    print(f"  Sidescan channels: port={port_id}, starboard={star_id}")
+
+    # ---- navigation -------------------------------------------------------------
+    ping = (rec["state"] == 2) & rec["has_pos"] & ~((rec["lat_i"] == 0) & (rec["lon_i"] == 0))
+    lat = rec["lat_i"][ping] * MAP_UNIT_TO_DEG
+    lon = rec["lon_i"][ping] * MAP_UNIT_TO_DEG
+    sane = (np.abs(lat) <= 90.0) & (np.abs(lon) <= 180.0)
+    lat, lon = lat[sane], lon[sane]
+    if lat.size < 10:
+        raise ValueError("file contains no usable positions")
+    epsg = determine_utm_epsg(lat, lon)
+    crs = CRS.from_epsg(epsg)
+    transformer = Transformer.from_crs("EPSG:4326", f"EPSG:{epsg}", always_xy=True)
+    e, n = transformer.transform(lon, lat)
+    t_nav = rec["tms"][ping][sane] / 1000.0
+
+    side_ids = [c for c in (port_id, star_id) if c is not None]
+    ref = (rec["state"] == 2) & (rec["chan"] == side_ids[0])
+    ping_dt = float(np.median(np.diff(rec["tms"][ref]))) / 1000.0 if ref.sum() > 2 else 0.1
+    ping_dt = min(max(ping_dt, 0.01), 2.0)
+    pos_sigma = max(POSITION_SMOOTH_WINDOW * ping_dt / math.sqrt(12.0), 0.0)
+    head_sigma = max(HEADING_SMOOTH_WINDOW * ping_dt / math.sqrt(12.0), pos_sigma, 0.3)
+    track = Track(t_nav, np.asarray(e), np.asarray(n), pos_sigma, head_sigma)
+    moving = track.speed[~track.in_gap]
+    print(f"  Projection: EPSG:{epsg} (UTM zone {epsg % 100}{'N' if epsg < 32700 else 'S'})")
+    print(f"  Navigation: ping interval {ping_dt * 1000:.0f} ms, median speed "
+          f"{np.median(moving):.2f} m/s, smoothing {pos_sigma:.1f} s (position) / "
+          f"{head_sigma:.1f} s (heading)"
+          + (f", {track.n_rejected} position spikes removed" if track.n_rejected else ""))
+
+    # ---- per-side geometry -------------------------------------------------------------
+    sides = {}
+    if port_id is not None:
+        sides["Port"] = (prepare_side(mm, rec, depths, track, port_id, "Port",
+                                      PORT_MAX_RANGE_OVERRIDE_M, PORT_RANGE_SCALE),
+                         -1.0, PORT_HEADING_OFFSET_DEG, channels[port_id])
+    if star_id is not None:
+        sides["Starboard"] = (prepare_side(mm, rec, depths, track, star_id, "Starboard",
+                                           STARBOARD_MAX_RANGE_OVERRIDE_M, STARBOARD_RANGE_SCALE),
+                              1.0, STARBOARD_HEADING_OFFSET_DEG, channels[star_id])
+    # ---- absorption ----------------------------------------------------------------------
+    first_side = next(iter(sides.values()))
+    info = first_side[3]
+    temps = first_side[0]["temp"]
+    temps = temps[np.isfinite(temps) & (temps > -2) & (temps < 45)]
+    water_temp = float(np.median(temps)) if temps.size else 15.0
+    f0, f1 = info.get("start_freq_hz"), info.get("end_freq_hz")
+    freq_khz = 0.5 * (f0 + f1) / 1000.0 if f0 and f1 else None
+    if ABSORPTION_COEFF is not None:
+        alpha = float(ABSORPTION_COEFF)
+        print(f"  Absorption: {alpha:.4f} dB/m (configured)")
+    elif freq_khz:
+        alpha = absorption_db_per_m(freq_khz, water_temp, SALINITY_PPT)
+        print(f"  Absorption: {alpha:.4f} dB/m ({freq_khz:.0f} kHz, {water_temp:.1f} C, "
+              f"{SALINITY_PPT:g} ppt)")
     else:
-        print(f"  Coordinate type: Projected (unknown CRS)")
+        alpha = 0.06
+        print(f"  Absorption: {alpha:.4f} dB/m (frequency not in file; default)")
+    report.update({
+        "unit_product_number": header.get("unit_product_number"),
+        "unit_software_version": header.get("unit_software_version"),
+        "recorded_utc": recorded.strftime("%Y-%m-%d %H:%M:%S") if recorded else None,
+        "epsg": epsg, "frequency_khz": freq_khz, "water_temp_c": round(water_temp, 2),
+        "absorption_db_per_m": round(alpha, 5), "counts_per_db": round(COUNTS_PER_DB, 3),
+        "channels": channels,
+        "depth_fields_zigzag": bool(depths["zigzag"]),
+    })
 
-    print(f"  Port pings:  {len(ss_port)}")
-    print(f"  Star pings:  {len(ss_star)}")
+    if WRITE_METADATA_CSV:
+        try:
+            write_metadata_csv(META_DIR, rec, depths, header, track, transformer, epsg,
+                               channels, port_id, star_id)
+        except Exception as exc:                      # metadata is a by-product; keep going
+            print(f"  WARNING: could not write metadata CSV ({exc})")
 
-    with open(RSD_FILE, 'rb') as f:
-        wf_p, tex_p, nav_p, sign_p = process_side(
-            f, ss_port, "Port", -1, transformer=transformer,
-            payload_mode_override=PAYLOAD_MODE_OVERRIDE_PORT,
-            reverse_samples=REVERSE_PORT_SAMPLES,
-            heading_offset_deg=PORT_HEADING_OFFSET_DEG,
-        )
-        wf_s, tex_s, nav_s, sign_s = process_side(
-            f, ss_star, "Starboard", 1, transformer=transformer,
-            payload_mode_override=PAYLOAD_MODE_OVERRIDE_STARBOARD,
-            reverse_samples=REVERSE_STARBOARD_SAMPLES,
-            heading_offset_deg=STARBOARD_HEADING_OFFSET_DEG,
-        )
+    # ---- process each side ------------------------------------------------------------------
+    products = {}
+    for name, (side, sign, hoff, cinfo) in sides.items():
+        print(f"\n--- Processing {name} Side ---")
+        products[name] = compute_side(mm, rec, side, name, sign, hoff, cinfo, OUTPUT_RESOLUTION,
+                                      alpha, report)
+    del rec
+    if all(prod is None for prod in products.values()):
+        raise ValueError("no usable pings (check MIN_SPEED_MS and the file's navigation)")
 
-    # Save individual side GeoTIFFs
-    print("\n--- Saving Individual GeoTIFFs ---")
-    save_geotiff(
-        wf_p, nav_p, sign_p, OUTPUT_RESOLUTION,
-        os.path.join(OUTPUT_DIR, "port_intensity.tif"),
-        raster_crs=output_crs,
-        transformer=transformer if coord_type == 'geographic' else None,
-    )
-    save_geotiff(
-        wf_s, nav_s, sign_s, OUTPUT_RESOLUTION,
-        os.path.join(OUTPUT_DIR, "star_intensity.tif"),
-        raster_crs=output_crs,
-        transformer=transformer if coord_type == 'geographic' else None,
-    )
-
-    # Save merged port+starboard mosaic
-    print("\n--- Saving Merged Mosaic ---")
-    wf_p_matched, wf_s_matched = match_side_levels(wf_p, wf_s)
-
-    downscan_nadir = None
-    if APPLY_DOWNSCAN_NADIR_FILL:
-        ds_meta_path = os.path.join(META_DIR, DOWNSCAN_META_NAME)
-        if os.path.exists(ds_meta_path):
-            ds_meta = pd.read_csv(ds_meta_path)
-            with open(RSD_FILE, 'rb') as f:
-                downscan_nadir = process_downscan_nadir(f, ds_meta)
-            downscan_nadir = match_downscan_levels(downscan_nadir, wf_p_matched, wf_s_matched)
+    # ---- where was the transducer? ------------------------------------------------------------
+    print("\n--- Mosaicking ---")
+    forward, starboard = TRANSDUCER_OFFSET_FORWARD_M, TRANSDUCER_OFFSET_STARBOARD_M
+    offset_info = {"source": "configured"}
+    if forward is None or starboard is None:
+        t_off = time.time()
+        m_fwd, m_stb, offset_info = estimate_transducer_offset(products)
+        offset_info["seconds"] = round(time.time() - t_off, 1)
+        if m_fwd is None:
+            offset_info["source"] = "not measurable"
+            print(f"  Transducer offset: not measurable ({offset_info.get('status')}).")
         else:
-            print(f"  Downscan metadata not found at {ds_meta_path}, skipping nadir fill")
+            offset_info["source"] = "measured"
+            print(f"  Transducer offset measured from lines run in opposite directions "
+                  f"(correlation {offset_info['correlation']:.2f}):\n"
+                  f"    {m_fwd:+.2f} m forward (survey halves "
+                  f"{' / '.join(f'{h:+.2f}' for h in offset_info['half_forward_m'])}), "
+                  + (f"{m_stb:+.2f} m to starboard (halves "
+                     f"{' / '.join(f'{h:+.2f}' for h in offset_info['half_starboard_m'])})"
+                     if m_stb is not None else "sideways offset not measurable"))
+        if forward is None:
+            forward = m_fwd if m_fwd is not None else 0.0
+        if starboard is None:
+            starboard = m_stb if m_stb is not None else 0.0
+    forward, starboard = float(forward), float(starboard)
+    if offset_info["source"] == "not measurable":
+        print(f"    Using {forward:+.2f} m forward / {starboard:+.2f} m starboard. If you know where the "
+              f"transducer sits relative\n    to the GPS antenna, set TRANSDUCER_OFFSET_FORWARD_M / "
+              f"TRANSDUCER_OFFSET_STARBOARD_M.")
+    else:
+        print(f"  Transducer taken to be {abs(forward):.2f} m "
+              f"{'behind' if forward < 0 else 'ahead of'} and {abs(starboard):.2f} m to "
+              f"{'port' if starboard < 0 else 'starboard'} of the recorded GPS position"
+              + ("" if offset_info["source"] == "configured"
+                 else f"\n    (to keep this for your boat: TRANSDUCER_OFFSET_FORWARD_M = {forward:.1f}, "
+                      f"TRANSDUCER_OFFSET_STARBOARD_M = {starboard:.1f})"))
+    offset_info.update({"forward_m": round(forward, 3), "starboard_m": round(starboard, 3)})
+    report["transducer_offset"] = offset_info
 
-    save_merged_geotiff(
-        wf_p_matched, nav_p, wf_s_matched, nav_s,
-        OUTPUT_RESOLUTION,
-        os.path.join(OUTPUT_DIR, "intensity.tif"),
-        raster_crs=output_crs,
-        transformer=transformer if coord_type == 'geographic' else None,
-        downscan_nadir=downscan_nadir,
-    )
-    save_merged_geotiff(
-        tex_p, nav_p, tex_s, nav_s,
-        OUTPUT_RESOLUTION,
-        os.path.join(OUTPUT_DIR, "texture.tif"),
-        raster_crs=output_crs,
-        transformer=transformer if coord_type == 'geographic' else None,
-    )
+    grid = make_grid(products, forward, starboard, OUTPUT_RESOLUTION, crs)
+    print(f"  Grid: {grid.width} x {grid.height} pixels at {OUTPUT_RESOLUTION * 100:.1f} cm")
+    report.update({"grid_width": grid.width, "grid_height": grid.height})
+    accs = {}
+    for name in list(products):
+        prod = products[name]
+        accs[name] = None if prod is None else splat_side(prod, grid, forward, starboard)
+        products[name] = None                        # release the waterfall of this side
+        del prod
+    live = [a for a in accs.values() if a is not None]
+    if not live:
+        raise ValueError("no sidescan data could be gridded")
+
+    # ---- outputs ---------------------------------------------------------------------------------
+    print("\n--- Writing GeoTIFFs ---")
+    if FIXED_STRETCH_LO is not None and FIXED_STRETCH_HI is not None:
+        lo, hi = float(FIXED_STRETCH_LO), float(FIXED_STRETCH_HI)
+        print(f"  Stretch: fixed {lo:.1f} .. {hi:.1f} dB")
+    else:
+        lo, hi, npx = compute_stretch(grid, live)
+        print(f"  Stretch: {STRETCH_LOW_PCT:g}-{STRETCH_HIGH_PCT:g} percentile = "
+              f"{lo:.1f} .. {hi:.1f} dB ({npx * grid.res ** 2 / 1e4:.2f} ha covered)")
+        report["covered_ha"] = round(npx * grid.res ** 2 / 1e4, 3)
+    report["stretch_lo_db"] = round(lo, 2)
+    report["stretch_hi_db"] = round(hi, 2)
+    outputs = {}
+    outputs["intensity"] = os.path.join(OUTPUT_DIR, "intensity.tif")
+    write_intensity(outputs["intensity"], grid, live, lo, hi, "merged port + starboard sidescan mosaic")
+    if WRITE_SIDE_RASTERS:
+        for name, fname in (("Port", "port_intensity.tif"), ("Starboard", "star_intensity.tif")):
+            if accs.get(name) is not None:
+                outputs[fname] = os.path.join(OUTPUT_DIR, fname)
+                write_intensity(outputs[fname], grid, [accs[name]], lo, hi, f"{name.lower()} sidescan")
+    if WRITE_TEXTURE:
+        outputs["texture"] = os.path.join(OUTPUT_DIR, "texture.tif")
+        tex = write_texture(outputs["texture"], grid, live)
+        if tex:
+            report["texture_stretch_db"] = [round(tex[0], 3), round(tex[1], 3)]
+    report["outputs"] = outputs
+    report["seconds"] = round(time.time() - t_all, 1)
+    with open(os.path.join(OUTPUT_DIR, "mosaic_report.json"), "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2, default=str)
 
     print("\n" + "=" * 60)
-    print("Done! Output files saved to:", OUTPUT_DIR)
+    print(f"Done in {time.time() - t_all:.0f} s. Output files saved to: {OUTPUT_DIR}")
     print("=" * 60)
+    return report
 
+
+def _expand_inputs(args):
+    files = []
+    for a in args:
+        if os.path.isdir(a):
+            files.extend(sorted(os.path.join(a, f) for f in os.listdir(a)
+                                if f.lower().endswith(".rsd")))
+        else:
+            files.append(a)
+    return files
 
 
 # === Execution ===
@@ -2184,11 +2434,21 @@ if __name__ == "__main__":
     print("Garmin Sidescan Mosaic Generator")
     print("=" * 60)
 
-    if not os.path.exists(RSD_FILE):
-        print(f"Input RSD file does not exist: {RSD_FILE}")
-        print("Set GARMIN_RSD_FILE environment variable or edit RSD_FILE in the script.")
+    inputs = _expand_inputs(sys.argv[1:]) if len(sys.argv) > 1 else [RSD_FILE]
+    missing = [p for p in inputs if not os.path.exists(p)]
+    if missing or not inputs:
+        for p in missing:
+            print(f"Input RSD file does not exist: {p}")
+        print("Set GARMIN_RSD_FILE environment variable, edit RSD_FILE in the script, "
+              "or pass .RSD files / folders on the command line.")
         sys.exit(1)
 
-    process_single_rsd(RSD_FILE)
-
-
+    failed = 0
+    for path in inputs:
+        try:
+            process_single_rsd(path)
+        except Exception as exc:
+            failed += 1
+            print(f"\nERROR processing {path}: {exc}")
+            traceback.print_exc()
+    sys.exit(1 if failed else 0)
