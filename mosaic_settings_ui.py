@@ -132,7 +132,8 @@ class _AdvancedDialog(tk.Toplevel):
         self.flags = {}
         for index, (key, label, hint) in enumerate((
             ("apply_destripe", "Destripe", "Correct short ping-to-ping changes in signal level."),
-            ("apply_speckle_filter", "Speckle filter", "Apply an adaptive Lee filter to reduce speckle."),
+            ("apply_speckle_filter", "Speckle filter",
+             "Average speckle within the sonar's own resolution. Off keeps every ping as recorded."),
             ("build_overviews", "Build overviews", "Build internal GeoTIFF pyramids for faster map display."),
         )):
             var = tk.BooleanVar(self, getattr(current, key))

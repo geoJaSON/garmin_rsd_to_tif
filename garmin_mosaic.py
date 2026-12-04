@@ -20,7 +20,9 @@ Pipeline
    by an empirical angular response + range residual per side, removal of
    ping-to-ping stripes, and repair of pings that lost signal.
 5. Slant-to-ground range correction with the per-ping altitude; speckle
-   reduction matched to the along-track beam footprint.
+   averaging kept inside the data's own resolution (a fraction of the beam
+   footprint along track and of the ping spacing across track), so the
+   fine grain of the record is preserved.
 6. Transducer position: the offset between the GPS antenna and the transducer
    is measured by registering lines run in opposite directions (or taken from
    the configuration) and applied to every ping.
@@ -34,8 +36,9 @@ Outputs (in garmin_output_<name>/processed/)
 3. texture.tif                           local roughness (std-dev of dB) of the mosaic
 4. mosaic_report.json                    parameters decoded / measured / used
 and garmin_output_<name>/meta/*.csv with the decoded per-ping metadata.
-All rasters are 8-bit (0 = no data), tiled, LZW-compressed, with overviews;
-the dB range mapped to 1..255 is recorded in the report and the GeoTIFF tags.
+All rasters are 8-bit (0 = no data), tiled, LZW-compressed, with overviews.
+Intensity is linear in dB with the typical seabed at a mid grey; the dB range
+mapped to 1..255 is recorded in the report and the GeoTIFF tags.
 
 Usage
     python garmin_mosaic.py                  # uses RSD_FILE / GARMIN_RSD_FILE
@@ -53,7 +56,6 @@ import struct
 import sys
 import time
 import traceback
-import warnings
 import zlib
 
 from mosaic_job import (
@@ -125,8 +127,10 @@ NADIR_FILL = True                 # extend the first valid sample inward to the 
 BLANKING_M = 0.15                 # ignore samples closer than this (transmit pulse)
 
 # --- Navigation --------------------------------------------------------------
-POSITION_SMOOTH_WINDOW = 40       # pings; smoothing of the GPS track
-HEADING_SMOOTH_WINDOW = 100       # pings; smoothing of the course used as heading
+# Along-track filters are sized in seconds or metres, never in pings, so that a unit
+# pinging 25 times a second is treated the same as one pinging 12 times a second.
+POSITION_SMOOTH_S = 3.3           # seconds; smoothing of the GPS track
+HEADING_SMOOTH_S = 8.2            # seconds; smoothing of the course used as heading
 MIN_SPEED_MS = 0.3                # pings recorded below this speed are skipped
 MAX_FILL_DISTANCE = 2.0           # metres; larger gaps between pings are left empty
 PORT_HEADING_OFFSET_DEG = 0.0     # rotate a side's look direction (transducer misalignment)
@@ -152,7 +156,7 @@ SALINITY_PPT = MosaicSettings.salinity_ppt  # 0 fresh, ~15 brackish/estuary, 35 
 APPLY_ANGULAR_NORMALIZATION = True   # empirical beam-pattern / angular response removal
 FIT_RANGE_RESIDUAL = True            # also fit a smooth residual range curve
 APPLY_DESTRIPE = MosaicSettings.apply_destripe  # remove ping-to-ping level stripes
-DESTRIPE_WINDOW = 61                 # pings; anomalies shorter than half of this are stripes
+DESTRIPE_WINDOW_S = 5.0              # seconds; anomalies shorter than half of this are stripes
 DESTRIPE_MIN_EXTENT_M = 5.0          # only anomalies wider than this across track are stripes
 FILL_DROPOUTS = True                 # rebuild pings/ranges that lost signal from their neighbours
 DROPOUT_DB = 5.0                     # level loss (dB) at which a sample is half trusted
@@ -163,22 +167,31 @@ DROPOUT_DB = 5.0                     # level loss (dB) at which a sample is half
 FILL_TRANSIENT_SHADOWS = True
 TRANSIENT_DB = 3.5                   # darker than the surrounding pings by at least this
 TRANSIENT_MIN_LENGTH_M = 1.5         # ... over at least this much ground range
-MULTILOOK_FACTOR = 1.0               # along-track speckle averaging (x beam footprint); 0 = off
+TRANSIENT_MAX_S = 0.2                # ... and gone again within about this long (seconds)
+# Speckle is averaged only as far as the data's own resolution allows: along track within
+# the beam footprint, across track up to the distance between pings. Anything wider trades
+# real detail for smoothness (raise the two factors if you prefer a smoother picture).
+APPLY_SPECKLE_FILTER = MosaicSettings.apply_speckle_filter  # False = every ping as recorded
+MULTILOOK_FACTOR = 0.5               # along-track averaging, as a fraction of the beam footprint
+ACROSS_SMOOTH_FACTOR = 0.5           # across-track averaging, as a fraction of the ping spacing
+ACROSS_SMOOTH_MAX_M = 0.25           # ... but never wider than this (metres)
 ALONG_TRACK_BEAMWIDTH_DEG = None     # None = from file (fallback 1.5 deg)
-APPLY_SPECKLE_FILTER = MosaicSettings.apply_speckle_filter  # adaptive (Lee) speckle filter on each side
-SPECKLE_WINDOW_M = 0.35              # across-track size of the speckle filter window
-SPECKLE_WINDOW_PINGS = 3             # along-track size of the speckle filter window
 NADIR_SMOOTH_M = 0.8                 # along-track smoothing of the strip under the boat (m)
 CLIP_DB = (-25.0, 20.0)              # limits of normalised backscatter before averaging
 
 # --- Mosaicking --------------------------------------------------------------
 OVERLAP_SHARPNESS = 3.0           # 1 = plain quality-weighted mean, larger = best geometry wins
 NADIR_WEIGHT_ANGLE_DEG = 35.0     # samples steeper than this are progressively down-weighted
-MOSAIC_SMOOTH_SIGMA_PX = 0.6      # light Gaussian on the final grid (0 = off)
+MOSAIC_SMOOTH_SIGMA_PX = 0.0      # extra Gaussian on the final grid, in pixels (0 = off)
 
 # --- Display stretch ---------------------------------------------------------
-STRETCH_LOW_PCT = 2.0             # dB percentiles mapped to 1..255 (0 = nodata)
-STRETCH_HIGH_PCT = 98.0
+# The 8-bit rasters are linear in dB. The typical seabed (the median) is kept at a mid
+# grey, and the range is the smallest one that still holds both percentiles below, so
+# shadows keep their depth and highlights are not clipped to white.
+STRETCH_LOW_PCT = 2.0             # darkest / brightest percentiles that must stay inside 1..255
+STRETCH_HIGH_PCT = 99.5
+STRETCH_MEDIAN_GREY = (0.42, 0.55)   # the median is kept inside this band (0 = black, 1 = white)
+STRETCH_MIN_RANGE_DB = 18.0       # never stretch harder than this (speckle would dominate)
 FIXED_STRETCH_LO = None           # set both (dB) to use the same stretch across surveys
 FIXED_STRETCH_HI = None
 TEXTURE_WINDOW_M = 0.75           # texture = std-dev of dB inside this window (metres)
@@ -211,7 +224,7 @@ GROUND_BIN_FRACTION = 0.7                  # ground-range bin = this x output re
 TILE = 256                                 # accumulator tile size (pixels)
 BLOCK = 512                                # GeoTIFF block size (pixels)
 PROCESS_CHUNK = 1024                       # pings per processing block
-CHUNK_HALO = 32                            # extra pings each side for along-track filters
+ALONG_REACH_M = 1.8                        # longest along-track smoothing / rebuilding distance
 
 # antenna-to-transducer offset measurement
 OFFSET_MAX_M = 8.0                # largest along-track |offset| searched for
@@ -1126,21 +1139,22 @@ def estimate_stripes(seg_mean, seg_len_m, window, min_extent_m):
     return np.clip(stripe, -18.0, 12.0).astype(np.float32)
 
 
-def transient_shadow_mask(g, has, box_bins, run_bins, drop_db):
+def transient_shadow_mask(g, has, box_bins, run_bins, drop_db, half_pings=2):
     """Ground-range runs that are much darker than the same range in the pings around them.
 
     g: (pings, bins) linear intensity, has: validity. A bin is flagged when the level
-    averaged over `box_bins` of range lies `drop_db` below the median of the five pings
-    centred on it for at least `run_bins` in a row. Anything lasting three pings or more
-    moves that median and is therefore left alone.
+    averaged over `box_bins` of range lies `drop_db` below the median of the
+    2 * half_pings + 1 pings centred on it for at least `run_bins` in a row. Anything
+    lasting longer than half_pings pings moves that median and is therefore left alone.
     """
+    win = 2 * int(half_pings) + 1
     w = has.astype(np.float32)
     num = uniform_filter1d((g * w).astype(np.float32), box_bins, axis=1, mode="nearest")
     den = uniform_filter1d(w, box_bins, axis=1, mode="nearest")
     ok = den > 0.5
     z = np.where(ok, 10.0 * np.log10(np.maximum(num, 1e-6) / np.maximum(den, 1e-6)), 0.0)
-    med = median_filter(z, size=(5, 1), mode="nearest")
-    enough = uniform_filter1d(ok.astype(np.float32), 5, axis=0, mode="nearest") > 0.75
+    med = median_filter(z, size=(win, 1), mode="nearest")
+    enough = uniform_filter1d(ok.astype(np.float32), win, axis=0, mode="nearest") > 0.75
     cand = (ok & enough & (z - med < -drop_db)).astype(np.uint8)
     runs = minimum_filter1d(cand, run_bins, axis=1, mode="constant", cval=0)
     # back to the full run, plus the ends blurred by the range average and the neighbouring
@@ -1148,32 +1162,6 @@ def transient_shadow_mask(g, has, box_bins, run_bins, drop_db):
     runs = maximum_filter1d(runs, run_bins + 2 * box_bins, axis=1, mode="constant", cval=0)
     runs = maximum_filter1d(runs, 3, axis=0, mode="constant", cval=0)
     return (runs > 0) & has
-
-
-def lee_filter(g, has, win_pings, win_bins):
-    """Adaptive (Lee) speckle filter for linear intensity with locally estimated noise."""
-    size = (int(win_pings) | 1, int(win_bins) | 1)
-    w = has.astype(np.float32)
-    g32 = np.where(has, g, 0.0).astype(np.float32)
-    cnt = uniform_filter(w, size, mode="nearest")
-    mean = uniform_filter(g32, size, mode="nearest") / np.maximum(cnt, 1e-6)
-    msq = uniform_filter(g32 * g32, size, mode="nearest") / np.maximum(cnt, 1e-6)
-    var = np.maximum(msq - mean * mean, 0.0)
-    ci2 = var / np.maximum(mean * mean, 1e-12)
-    # speckle strength per ground-range bin: homogeneous seabed dominates the lower quantiles
-    masked = np.where(has & (cnt > 0.6), ci2, np.nan)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)       # range bins without data are expected
-        cu2 = np.nanpercentile(masked, 35.0, axis=0)
-    ok = np.isfinite(cu2)
-    if ok.sum() < 3:
-        return g
-    cols = np.arange(cu2.size)
-    cu2 = np.interp(cols, cols[ok], cu2[ok])
-    cu2 = gaussian_filter1d(cu2, 6.0, mode="nearest")[None, :]
-    k = np.clip((1.0 - cu2 / np.maximum(ci2, 1e-12)) / (1.0 + cu2), 0.0, 1.0)
-    out = mean + k * (g32 - mean)
-    return np.where(has, out, 0.0)
 
 
 # =============================================================================
@@ -1246,6 +1234,39 @@ class Grid:
         self.transform = from_origin(self.e0, self.n0, res, res)
 
 
+def _accumulate(acc, grid, e, n, wv, gv):
+    """Add samples at map positions (e, n) to the accumulator.
+
+    Every sample is shared between the four pixels around it (bilinear weights). Dropping
+    each sample into the one pixel under it instead makes the picture jump by up to half a
+    pixel in a regular pattern, which shows as a fine weave across the mosaic.
+    """
+    fx = (e - grid.e0) * (1.0 / grid.res) - 0.5
+    fy = (grid.n0 - n) * (1.0 / grid.res) - 0.5
+    col = np.floor(fx)
+    row = np.floor(fy)
+    keep = (wv > 0) & (row >= 0) & (row < grid.height - 1) & (col >= 0) & (col < grid.width - 1)
+    if not keep.any():
+        return
+    fx, fy, col, row, wv, gv = fx[keep], fy[keep], col[keep], row[keep], wv[keep], gv[keep]
+    ax = (fx - col).astype(np.float32)
+    ay = (fy - row).astype(np.float32)
+    bx = 1.0 - ax
+    by = 1.0 - ay
+    col = col.astype(np.int64)
+    row = row.astype(np.int64)
+    r0, c0 = int(row.min()), int(col.min())
+    h, wd = int(row.max()) - r0 + 2, int(col.max()) - c0 + 2
+    lin = (row - r0) * wd + (col - c0)
+    num = np.zeros(h * wd, dtype=np.float64)
+    den = np.zeros(h * wd, dtype=np.float64)
+    for shift, share in ((0, bx * by), (1, ax * by), (wd, bx * ay), (wd + 1, ax * ay)):
+        idx = lin + shift
+        num += np.bincount(idx, weights=gv * share, minlength=h * wd)
+        den += np.bincount(idx, weights=wv * share, minlength=h * wd)
+    acc.add_window(r0, c0, num.reshape(h, wd).astype(np.float32), den.reshape(h, wd).astype(np.float32))
+
+
 def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, first, k_sub, y_c, area):
     """Rasterise the quads between consecutive pings `first` and `first + 1`.
 
@@ -1261,26 +1282,11 @@ def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, first, k_sub, y_c, area):
     uys = uy[first][:, None] + t[None, :] * (uy[nxt] - uy[first])[:, None]
     e = eb.reshape(-1, 1) + uxs.reshape(-1, 1) * y_c[None, :]
     n = nb.reshape(-1, 1) + uys.reshape(-1, 1) * y_c[None, :]
-    col = np.floor((e - grid.e0) * (1.0 / grid.res)).astype(np.int64)
-    row = np.floor((grid.n0 - n) * (1.0 / grid.res)).astype(np.int64)
     t32 = t.astype(np.float32)[None, :, None]
     a = area[:, None, :] / k_sub
     wv = ((1.0 - t32) * w[first][:, None, :] + t32 * w[nxt][:, None, :]) * a
     gv = ((1.0 - t32) * wg[first][:, None, :] + t32 * wg[nxt][:, None, :]) * a
-    wv = wv.reshape(-1)
-    gv = gv.reshape(-1)
-    row = row.reshape(-1)
-    col = col.reshape(-1)
-    keep = (wv > 0) & (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
-    if not keep.any():
-        return
-    row, col, wv, gv = row[keep], col[keep], wv[keep], gv[keep]
-    r0, c0 = int(row.min()), int(col.min())
-    h, wd = int(row.max()) - r0 + 1, int(col.max()) - c0 + 1
-    lin = (row - r0) * wd + (col - c0)
-    num = np.bincount(lin, weights=gv, minlength=h * wd).reshape(h, wd).astype(np.float32)
-    den = np.bincount(lin, weights=wv, minlength=h * wd).reshape(h, wd).astype(np.float32)
-    acc.add_window(r0, c0, num, den)
+    _accumulate(acc, grid, e.reshape(-1), n.reshape(-1), wv.reshape(-1), gv.reshape(-1))
 
 
 def _runs(sorted_idx):
@@ -1297,20 +1303,8 @@ def splat_single(acc, grid, pe, pn, ux, uy, wg, w, rows, y_c, area):
     """Rasterise individual pings (no neighbour to interpolate to)."""
     e = pe[rows][:, None] + ux[rows][:, None] * y_c[None, :]
     n = pn[rows][:, None] + uy[rows][:, None] * y_c[None, :]
-    col = np.floor((e - grid.e0) / grid.res).astype(np.int64).reshape(-1)
-    row = np.floor((grid.n0 - n) / grid.res).astype(np.int64).reshape(-1)
-    wv = (w[rows] * area).reshape(-1)
-    gv = (wg[rows] * area).reshape(-1)
-    keep = (wv > 0) & (row >= 0) & (row < grid.height) & (col >= 0) & (col < grid.width)
-    if not keep.any():
-        return
-    row, col, wv, gv = row[keep], col[keep], wv[keep], gv[keep]
-    r0, c0 = int(row.min()), int(col.min())
-    h, wd = int(row.max()) - r0 + 1, int(col.max()) - c0 + 1
-    lin = (row - r0) * wd + (col - c0)
-    num = np.bincount(lin, weights=gv, minlength=h * wd).reshape(h, wd).astype(np.float32)
-    den = np.bincount(lin, weights=wv, minlength=h * wd).reshape(h, wd).astype(np.float32)
-    acc.add_window(r0, c0, num, den)
+    _accumulate(acc, grid, e.reshape(-1), n.reshape(-1), (w[rows] * area).reshape(-1),
+                (wg[rows] * area).reshape(-1))
 
 
 # =============================================================================
@@ -1421,7 +1415,10 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     seg_len = width // n_seg
     seg_len_m = seg_len * float(np.median(dr))
     stripe = np.zeros((n, n_seg), dtype=np.float32)
-    if settings.apply_destripe and n > 2 * DESTRIPE_WINDOW:
+    med_dt = float(np.median(np.diff(t))) if n > 1 else 0.1
+    med_dt = min(max(med_dt, 0.005), 5.0)
+    destripe_win = max(15, int(round(DESTRIPE_WINDOW_S / med_dt))) | 1
+    if settings.apply_destripe and n > 2 * destripe_win:
         seg_mean = np.full((n, n_seg), np.nan, dtype=np.float32)
         for a in _progress(range(0, n, 4000), f"  {side_name} stripe analysis"):
             sl = slice(a, min(n, a + 4000))
@@ -1433,7 +1430,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
                 m = np.nansum(z, axis=2) / np.maximum(cnt, 1)
             m[cnt < max(4, seg_len // 4)] = np.nan
             seg_mean[sl] = m
-        stripe = estimate_stripes(seg_mean, seg_len_m, DESTRIPE_WINDOW, DESTRIPE_MIN_EXTENT_M)
+        stripe = estimate_stripes(seg_mean, seg_len_m, destripe_win, DESTRIPE_MIN_EXTENT_M)
         del seg_mean
     # sample -> segment interpolation (same for every ping)
     seg_pos = np.clip((np.arange(width) + 0.5) / seg_len - 0.5, 0.0, n_seg - 1.0)
@@ -1464,8 +1461,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
 
     step = np.hypot(np.diff(pe), np.diff(pn))
     dt_ping = np.diff(t)
-    med_dt = float(np.median(dt_ping)) if n > 1 else 0.1
-    med_step = float(np.median(step)) if n > 1 else 0.2
+    med_step = max(float(np.median(step)) if n > 1 else 0.2, 0.01)
     # pings i and i+1 are joined unless there is a gap in the recording
     joined = (dt_ping < max(4.0 * med_dt, 0.5)) & (step <= MAX_FILL_DISTANCE)
 
@@ -1479,8 +1475,14 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     b_main = rad.B[rad.main_tid].astype(np.float64)
     power = float(OVERLAP_SHARPNESS)
     lo_db, hi_db = CLIP_DB
-    lee_bins = max(3, int(round(SPECKLE_WINDOW_M / dy)))
-    max_sigma = CHUNK_HALO / 3.5
+    despeckle = bool(settings.apply_speckle_filter)
+    multilook = float(MULTILOOK_FACTOR) if despeckle else 0.0
+    across_fwhm = min(ACROSS_SMOOTH_FACTOR * med_step, ACROSS_SMOOTH_MAX_M) if despeckle else 0.0
+    across_sigma = across_fwhm / 2.355 / dy                      # in ground-range bins
+    # along-track filters reach the same distance whatever the ping spacing
+    halo = int(min(max(math.ceil(3.5 * ALONG_REACH_M / med_step), 16), 512))
+    max_sigma = halo / 3.5
+    shadow_half = int(min(max(round(TRANSIENT_MAX_S / med_dt), 1), halo // 2))
 
     def smooth_along(arr, sig):
         """Gaussian along track with a different sigma per ground-range bin (in bands)."""
@@ -1503,7 +1505,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     wm_all = np.zeros((n, nb), dtype=np.float32)
     for a in _progress(range(0, n, PROCESS_CHUNK), f"  {side_name} processing"):
         b = min(n, a + PROCESS_CHUNK)
-        lo, hi = max(0, a - CHUNK_HALO), min(n, b + CHUNK_HALO)
+        lo, hi = max(0, a - halo), min(n, b + halo)
         sl = slice(lo, hi)
         m = hi - lo
         z = rad.normalize(wf[sl], r0, dr, alt, ns, sl)
@@ -1549,8 +1551,8 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         # share of every bin that is rebuilt from the pings around it
         rebuild = 1.0 - trust if FILL_DROPOUTS else np.zeros_like(g)
         del s_full, vsum, isum
-        if FILL_TRANSIENT_SHADOWS and m > 6:
-            shadow = transient_shadow_mask(g, has, shadow_box, shadow_run, float(TRANSIENT_DB))
+        if FILL_TRANSIENT_SHADOWS and m > 2 * shadow_half + 2:
+            shadow = transient_shadow_mask(g, has, shadow_box, shadow_run, float(TRANSIENT_DB), shadow_half)
             trust = np.where(shadow, 0.0, trust)
             rebuild = np.where(shadow, 1.0, rebuild)
             n_shadow += int(shadow[a - lo:b - lo].sum())
@@ -1575,7 +1577,7 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         # ---- along-track averaging: beam footprint, plus the strip under the boat ----
         spacing = max(float(np.median(step[lo:hi - 1])) if hi - lo > 2 else med_step, 0.02)
         alt_med = float(np.median(alt[sl]))
-        sig = MULTILOOK_FACTOR * bw_rad * np.sqrt(y_c ** 2 + alt_med ** 2) / spacing / 2.355
+        sig = multilook * bw_rad * np.sqrt(y_c ** 2 + alt_med ** 2) / spacing / 2.355
         y_first = float(np.median(y_c[first_valid[any_valid]])) if any_valid.any() else 0.0
         if NADIR_SMOOTH_M > 0 and y_first > 0:
             taper = np.clip(1.0 - (y_c - y_first) / (1.5 * y_first), 0.0, 1.0)
@@ -1590,16 +1592,27 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         else:
             ws = wq.copy()
         # ---- rebuild samples that lost signal from the surrounding pings --------------
+        # A gap of a ping or two is bridged from the pings right next to it, which keeps the
+        # grain of the picture; longer gaps have to reach further and come out smoother.
         if m > 8 and rebuild.any():
-            wide = np.minimum(np.maximum(3.0 * sig, 4.0), max_sigma)
+            near = np.minimum(np.maximum(sig, 1.0), max_sigma)
+            wide = np.minimum(np.maximum(3.0 * sig, 0.8 / spacing), max_sigma)
+            gn = smooth_along(g * wq, near)
+            wn = smooth_along(wq, near)
             gw = smooth_along(g * wq, wide)
             ww = smooth_along(wq, wide)
             bg_ok = has & (ww > 0.05)
+            use_near = np.clip(wn / 0.1, 0.0, 1.0)
+            fill = use_near * gn / np.maximum(wn, 1e-6) + (1.0 - use_near) * gw / np.maximum(ww, 1e-6)
             blend = np.where(bg_ok, rebuild, 0.0)
-            g = (1.0 - blend) * g + blend * np.where(bg_ok, gw / np.maximum(ww, 1e-6), 0.0)
-            del gw, ww
-        if settings.apply_speckle_filter:
-            g = lee_filter(g, has, SPECKLE_WINDOW_PINGS, lee_bins)
+            g = (1.0 - blend) * g + blend * np.where(bg_ok, fill, 0.0)
+            del gn, wn, gw, ww, fill
+        if across_sigma >= 0.4:
+            hw = has.astype(np.float64)
+            num = gaussian_filter1d(g * hw, across_sigma, axis=1, mode="constant", truncate=3.0)
+            den = gaussian_filter1d(hw, across_sigma, axis=1, mode="constant", truncate=3.0)
+            g = np.where(has, num / np.maximum(den, 1e-6), 0.0)
+            del hw, num, den
 
         # ---- mosaic weight: geometry x signal quality x turn compression ------------------
         theta = np.degrees(np.arctan2(y_c[None, :], alt[sl][:, None]))
@@ -1626,6 +1639,8 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         "sample_spacing_m": round(float(np.median(dr)), 5),
         "along_track_beamwidth_deg": bw,
         "median_ping_spacing_m": round(med_step, 3),
+        "median_ping_interval_s": round(med_dt, 4),
+        "destripe_window_pings": int(destripe_win),
         "stripe_rms_db": round(stripe_rms, 2),
         "dropout_percent": round(dropout_pct, 2),
         "transient_shadow_percent": round(100.0 * n_shadow / max(n_bins, 1), 3),
@@ -1690,7 +1705,7 @@ def splat_side(prod, grid, forward_m, starboard_m):
             dist = np.hypot(de, dn)
             dmax = dist.max(axis=1)
             ok_pair = joined[first_idx] & (dmax <= MAX_FILL_DISTANCE)
-            k_need = np.clip(np.ceil(dmax / (GROUND_BIN_FRACTION * res)), 1, None).astype(int)
+            k_need = np.clip(np.ceil(dmax / res), 1, None).astype(int)
             area = (dist * dy / (res * res)).astype(np.float32)
             loc = first_idx - a
             for kk in np.unique(k_need[ok_pair]):
@@ -1996,8 +2011,8 @@ def occupied_blocks(grid, accs):
     return [(r, c, h, w) for r, c, h, w in iter_blocks(grid) if (r // BLOCK, c // BLOCK) in keys]
 
 
-def compute_stretch(grid, accs):
-    """dB limits for the 8-bit output from the mosaic's percentiles."""
+def mosaic_percentiles(grid, accs, percents):
+    """dB percentiles of the mosaic (from a histogram) and the number of covered pixels."""
     edges = np.arange(-60.0, 60.0001, 0.05)
     hist = np.zeros(edges.size - 1, dtype=np.int64)
     for r, c, h, w in occupied_blocks(grid, accs):
@@ -2007,15 +2022,28 @@ def compute_stretch(grid, accs):
         v = db[np.isfinite(db)]
         if v.size:
             hist += np.histogram(np.clip(v, -59.99, 59.99), bins=edges)[0]
-    total = hist.sum()
+    total = int(hist.sum())
     if total == 0:
-        return -10.0, 10.0, 0
+        return None, 0
     cdf = np.cumsum(hist) / total
-    lo = float(edges[np.searchsorted(cdf, STRETCH_LOW_PCT / 100.0)])
-    hi = float(edges[min(np.searchsorted(cdf, STRETCH_HIGH_PCT / 100.0) + 1, edges.size - 1)])
-    if hi - lo < 1.0:
-        hi = lo + 1.0
-    return lo, hi, int(total)
+    centres = 0.5 * (edges[:-1] + edges[1:])
+    return {p: float(centres[min(np.searchsorted(cdf, p / 100.0), centres.size - 1)]) for p in percents}, total
+
+
+def stretch_limits(pct):
+    """dB limits of the 8-bit output.
+
+    The smallest range (at least STRETCH_MIN_RANGE_DB) that holds both tail percentiles
+    while the median stays inside the STRETCH_MEDIAN_GREY band; within that freedom the
+    median is put as near the darker end of the band as possible.
+    """
+    if pct is None:
+        return -10.0, 10.0
+    g_lo, g_hi = sorted(min(max(float(g), 0.05), 0.95) for g in np.atleast_1d(STRETCH_MEDIAN_GREY)[[0, -1]])
+    p_lo, med, p_hi = pct[STRETCH_LOW_PCT], pct[50.0], pct[STRETCH_HIGH_PCT]
+    span = max(p_hi - p_lo, float(STRETCH_MIN_RANGE_DB), (med - p_lo) / g_hi, (p_hi - med) / (1.0 - g_lo), 1.0)
+    lo = min(max(med - g_lo * span, p_hi - span), p_lo)
+    return lo, lo + span
 
 
 def to_uint8(values, lo, hi):
@@ -2107,8 +2135,8 @@ def write_texture(path, grid, accs, build_overviews=BUILD_OVERVIEWS):
         print("  Texture: no data")
         return None
     cdf = np.cumsum(hist) / total
-    lo = float(edges[np.searchsorted(cdf, STRETCH_LOW_PCT / 100.0)])
-    hi = float(edges[min(np.searchsorted(cdf, STRETCH_HIGH_PCT / 100.0) + 1, edges.size - 1)])
+    lo = float(edges[np.searchsorted(cdf, 0.02)])
+    hi = float(edges[min(np.searchsorted(cdf, 0.98) + 1, edges.size - 1)])
     if hi - lo < 0.1:
         hi = lo + 0.1
     with _open_geotiff(path, grid) as dst:
@@ -2286,8 +2314,8 @@ def _process(mm, report, t_all, settings, plan, on_stage):
     ref = (rec["state"] == 2) & (rec["chan"] == side_ids[0])
     ping_dt = float(np.median(np.diff(rec["tms"][ref]))) / 1000.0 if ref.sum() > 2 else 0.1
     ping_dt = min(max(ping_dt, 0.01), 2.0)
-    pos_sigma = max(POSITION_SMOOTH_WINDOW * ping_dt / math.sqrt(12.0), 0.0)
-    head_sigma = max(HEADING_SMOOTH_WINDOW * ping_dt / math.sqrt(12.0), pos_sigma, 0.3)
+    pos_sigma = max(POSITION_SMOOTH_S / math.sqrt(12.0), 0.0)
+    head_sigma = max(HEADING_SMOOTH_S / math.sqrt(12.0), pos_sigma, 0.3)
     track = Track(t_nav, np.asarray(e), np.asarray(n), pos_sigma, head_sigma)
     moving = track.speed[~track.in_gap]
     print(f"  Projection: EPSG:{epsg} (UTM zone {epsg % 100}{'N' if epsg < 32700 else 'S'})")
@@ -2414,9 +2442,15 @@ def _process(mm, report, t_all, settings, plan, on_stage):
         lo, hi = float(FIXED_STRETCH_LO), float(FIXED_STRETCH_HI)
         print(f"  Stretch: fixed {lo:.1f} .. {hi:.1f} dB")
     else:
-        lo, hi, npx = compute_stretch(grid, live)
-        print(f"  Stretch: {STRETCH_LOW_PCT:g}-{STRETCH_HIGH_PCT:g} percentile = "
-              f"{lo:.1f} .. {hi:.1f} dB ({npx * grid.res ** 2 / 1e4:.2f} ha covered)")
+        probe = (0.5, 1.0, 2.0, 5.0, 25.0, 50.0, 75.0, 95.0, 98.0, 99.0, 99.5)
+        pct, npx = mosaic_percentiles(grid, live, sorted(set(probe + (STRETCH_LOW_PCT, STRETCH_HIGH_PCT))))
+        lo, hi = stretch_limits(pct)
+        if pct is not None:
+            print("  Mosaic dB percentiles: " + ", ".join(f"{k:g}%={v:+.1f}" for k, v in pct.items()))
+            report["mosaic_db_percentiles"] = {f"{k:g}": round(v, 2) for k, v in pct.items()}
+        grey = (pct[50.0] - lo) / (hi - lo) if pct is not None else float("nan")
+        print(f"  Stretch: {lo:.1f} .. {hi:.1f} dB, median at {grey:.0%} grey "
+              f"({npx * grid.res ** 2 / 1e4:.2f} ha covered)")
         report["covered_ha"] = round(npx * grid.res ** 2 / 1e4, 3)
     report["stretch_lo_db"] = round(lo, 2)
     report["stretch_hi_db"] = round(hi, 2)

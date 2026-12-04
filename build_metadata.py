@@ -72,7 +72,7 @@ PROCESSING_FIELDS = {
     "PAYLOAD_MODE_OVERRIDE_PORT",
     "PAYLOAD_MODE_OVERRIDE_STARBOARD",
     "PORT_CHANNEL_OVERRIDE_ID",
-    "HEADING_SMOOTH_WINDOW",
+    "HEADING_SMOOTH_S",
     "MIN_SPEED_MS",
 }
 
@@ -583,7 +583,7 @@ def build_outing_row(area, local_date, tracks, processing_config):
         "output_resolution_m": processing_config.get("OUTPUT_RESOLUTION"),
         "fallback_range_m": processing_config.get("MAX_RANGE_FALLBACK"),
         "port_override_range_m": processing_config.get("PORT_MAX_RANGE_OVERRIDE_M"),
-        "heading_smooth_window_pings": processing_config.get("HEADING_SMOOTH_WINDOW"),
+        "heading_smooth_window_s": processing_config.get("HEADING_SMOOTH_S"),
         "min_speed_ms": processing_config.get("MIN_SPEED_MS"),
         "payload_mode_port": processing_config.get("PAYLOAD_MODE_OVERRIDE_PORT"),
         "payload_mode_starboard": processing_config.get("PAYLOAD_MODE_OVERRIDE_STARBOARD"),
@@ -694,7 +694,7 @@ def write_area_report_docx(area, rows_for_area, tracks_for_area, processing_conf
     add_bullet(doc, f"Range span from metadata: {range_text(track_summary['range_min_m'], track_summary['range_max_m'], ' m')}")
     add_bullet(doc, f"Fallback range setting: {fmt(processing_config.get('MAX_RANGE_FALLBACK'), ' m')}")
     add_bullet(doc, f"Port override range setting: {fmt(processing_config.get('PORT_MAX_RANGE_OVERRIDE_M'), ' m')}")
-    add_bullet(doc, f"Heading smoothing window: {fmt(processing_config.get('HEADING_SMOOTH_WINDOW'), ' pings')}")
+    add_bullet(doc, f"Heading smoothing window: {fmt(processing_config.get('HEADING_SMOOTH_S'), ' s')}")
     add_bullet(doc, f"Minimum speed filter: {fmt(processing_config.get('MIN_SPEED_MS'), ' m/s')}")
     add_bullet(doc, f"Payload mode (port/starboard): {fmt(processing_config.get('PAYLOAD_MODE_OVERRIDE_PORT'))} / {fmt(processing_config.get('PAYLOAD_MODE_OVERRIDE_STARBOARD'))}")
     add_bullet(doc, f"Port channel override: {fmt(processing_config.get('PORT_CHANNEL_OVERRIDE_ID'))}")
