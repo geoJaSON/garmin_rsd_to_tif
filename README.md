@@ -1,6 +1,6 @@
 # Garmin Sidescan Mosaic Generator
 
-Converts Garmin RSD sidescan sonar recordings into georeferenced GeoTIFF mosaics. `garmin_mosaic.py` reads the RSD file directly and takes its processing parameters (side, range, bottom depth, frequency, beamwidth, water temperature) from the recording itself, so no per-file tuning is needed.
+Converts Garmin RSD sidescan sonar recordings into georeferenced GeoTIFF mosaics. `garmin_mosaic.py` reads sidescan channels, sample ranges, recorded depths, frequency, beamwidth and water temperature from the recording and writes a processing report alongside the rasters.
 
 ## Outputs
 
@@ -9,10 +9,11 @@ Written to `garmin_output_<filename>/processed/` next to the input file:
 | File | Description |
 |------|-------------|
 | `intensity.tif` | Merged port + starboard backscatter mosaic |
-| `texture.tif` | Local roughness of the mosaic (standard deviation of dB; high = rough/patchy bottom). It lights up wherever the picture changes quickly, much like an edge detector, and is meant as a second layer for telling bottom types apart; `intensity.tif` is the picture |
+| `texture.tif` | Local standard deviation of mosaic intensity in dB. Edges, shadows and changes in seabed brightness all increase texture. |
+| `observation_support.tif` | Color-coded support for the merged intensity. Teal = observed, amber = reconstructed, purple = mixed. |
 | `port_intensity.tif` | Port side only |
 | `star_intensity.tif` | Starboard side only |
-| `mosaic_report.json` | Everything that was decoded, measured and used for this file |
+| `mosaic_report.json` | Processing settings, per-side depth checks, alignment diagnostics, intensity scale and coverage by observation class |
 
 and to `garmin_output_<filename>/meta/`:
 
@@ -42,16 +43,16 @@ Rasters are uint8 GeoTIFFs (0 = no data) in the auto-detected UTM zone, tiled, L
 
 1. **Native RSD reader** - walks the file header and every record (header, body, samples, trailer), verifies CRCs and resynchronises after damaged data.
 2. **Navigation** - positions from all channels are merged into one track, projected to UTM and smoothed; heading is the smoothed course over ground. Position spikes and recording gaps are handled.
-3. **Altitude** - the recorded bottom depth of every ping, checked against the first seabed return in the sidescan data. If the file has no usable depth the first return is tracked instead.
+3. **Altitude** - Auto checks each recorded depth against the ping's slant range. It uses a sidescan bottom return for pings with missing or rejected depths and skips pings for which neither source supplies a usable altitude.
 4. **Radiometry in dB** - Garmin samples are log-encoded and already carry the unit's own time-varied gain. Only the remaining range law (`10*log10(R) + 2*alpha*R`, alpha from frequency and temperature) is applied, then an empirical angular response and range residual are fitted per side from the data and removed. Different range settings within a file get their own tables.
-5. **Destriping and dropout repair** - ping-to-ping level stripes (boat motion, waves) are measured against the pings of the surrounding few seconds and removed. Pings or ranges that lost the signal, and the brief shadows of fish, bubbles or drifting weed passing the transducer, are rebuilt from the pings next to them and given a low weight in the mosaic.
+5. **Destriping and dropout repair** - short, broad changes in return level are estimated from surrounding pings. Attenuated returns and brief dark streaks can be rebuilt from neighboring pings with usable signal. This can also replace a real object's shadow.
 6. **Slant-to-ground range correction** - per ping with its own altitude: `Rg = sqrt(Rs^2 - H^2)`.
-7. **Speckle averaging inside the data's own resolution** - pings are averaged along track over half the beam footprint (which grows with range, as the real resolution does) and across track over half the ping spacing. Nothing is averaged further than the sonar can resolve, so the fine grain of the record is kept (see below).
-8. **Transducer position** - the distance between the GPS antenna and the transducer is measured by registering the lines run one way against the lines run the other way, and applied to every ping (see below).
+7. **Speckle averaging** - the default averaging widths are half the estimated beam footprint along track and half the ping spacing across track. The nadir strip has a separate smoothing width.
+8. **Transducer position** - apply the configured antenna-to-transducer offset or estimate an effective alignment from overlapping reciprocal passes.
 9. **Quality-weighted mosaicking** - every sample is drawn as a small quadrilateral between neighbouring pings and accumulated with a weight that favours good geometry (away from nadir, inside the beam, trusted signal, not compressed by a turn). Where lines overlap the best view of the seabed dominates and the rest blends in, rather than the first line winning.
 10. **Output** - a grey scale that is linear in dB and puts the survey's typical seabed at a mid grey, 8-bit GeoTIFFs with overviews, texture from the finished mosaic.
 
-Processing is done in blocks; the 1 GB sample survey (349,000 records, 44 ha at 5 cm) takes about 5 minutes and 5 GB of memory.
+Processing runs in blocks. On the development machine, the 1 GB August recording (349,005 records) took 6 minutes 37 seconds at 5 cm pixel spacing, with a peak memory use of 6.4 GiB.
 
 ## Setup
 
@@ -95,11 +96,11 @@ python garmin_mosaic_gui.py
 
 Use **Add files** or **Add folder** to queue recordings. Select a row to preview its destination and planned products. Set the pixel size in cm/pixel, choose the products, and select **Run batch**. Each recording produces its own mosaic. Existing products are flagged before a run. The default destination is beside the recording.
 
-**Advanced settings** includes channel selection, filters, and named boat profiles for transducer offsets. **Auto** estimates an offset from the survey. Enter `0` for a known zero offset.
+**Advanced settings** includes channel selection, filters, and boat profiles. **Auto** estimates an alignment for this survey. Use measured installation offsets for a boat profile. Enter `0` for a known zero offset.
 
 The queue processes one recording at a time. **Stop after file** leaves the remaining recordings queued. Select a finished row to view its mosaic or open its folder. Use **Requeue** to run a recording again. A successful rerun replaces the products it generated. Previously generated optional products stay on disk when disabled.
 
-Select a recording and choose **Open map** to explore its intensity mosaic. To view a side or texture raster, select its TIFF in the output file list first. You can also use **Open map** with an empty queue to browse saved GeoTIFFs. Drag to pan, scroll to zoom at the pointer, and choose **Fit** to return to the whole recording. The scale bar shows ground distance and the pointer readout shows latitude and longitude.
+Select a recording and choose **Open map** to explore its intensity mosaic. To view observation support, a single side, or texture, select its TIFF in the output file list first. You can also use **Open map** with an empty queue to browse saved GeoTIFFs. Drag to pan, scroll to zoom at the pointer, and choose **Fit** to return to the whole recording. The scale bar shows ground distance and the pointer readout shows latitude and longitude.
 
 The sonar map works offline. Turn on **Street map** to request tiles for the visible area from OpenStreetMap. To open a saved mosaic directly:
 
@@ -130,16 +131,9 @@ Output files are saved to a `garmin_output_<filename>/` directory next to each i
 
 A feature is recorded when the *transducer* passes it, but the file stores the position of the *GPS antenna*. On a small boat the two are usually a few metres apart, which draws every feature that far ahead of where it is, and draws it twice where lines run in opposite directions overlap.
 
-If the survey contains lines run in opposite directions, the script measures the offset from the data and prints it:
+Auto searches for the shift that aligns observed returns on overlapping passes in opposite directions. It checks overlap, competing or broad peaks in both dimensions, and agreement between two spatial halves. If repeated bottom features make a shift ambiguous, or there is insufficient evidence, the automatic components fall back to zero. The report records the reason and identifies each applied component as configured, registered, or zero fallback.
 
-```
-Transducer offset measured from lines run in opposite directions (correlation 0.21):
-  -2.97 m forward (survey halves -2.98 / -2.96), +0.45 m to starboard (halves +0.41 / +0.53)
-Transducer taken to be 2.97 m behind and 0.45 m to starboard of the recorded GPS position
-  (to keep this for your boat: TRANSDUCER_OFFSET_FORWARD_M = -3.0, TRANSDUCER_OFFSET_STARBOARD_M = 0.4)
-```
-
-The measurement is only accepted when the two sets of lines clearly correlate and both halves of the survey agree; otherwise 0 is used and the script says so. Once you know the values for your boat (measured with a tape, or from a survey with good overlap), set `TRANSDUCER_OFFSET_FORWARD_M` and `TRANSDUCER_OFFSET_STARBOARD_M` so that every file, including single lines, is positioned the same way.
+This shift can absorb navigation timing as well as antenna placement. For a reusable boat profile, measure the physical antenna-to-transducer distances independently and enter the signed forward and starboard components.
 
 ## Track Inventory Utility
 
@@ -165,7 +159,7 @@ All parameters are defined at the top of `garmin_mosaic.py`. The defaults are me
 | `PORT_MAX_RANGE_OVERRIDE_M`, `STARBOARD_MAX_RANGE_OVERRIDE_M`, `MAX_RANGE_FALLBACK` | `None` | Force / supply a slant range; `None` = read it from every ping |
 | `SWATH_LIMIT_M` | `None` | Keep only ground ranges below this (e.g. to drop a noisy outer swath) |
 | `ALTITUDE_SOURCE` | `"auto"` | `"auto"` recorded depth checked against the sidescan, `"recorded"`, or `"sidescan"` |
-| `TRANSDUCER_OFFSET_FORWARD_M`, `TRANSDUCER_OFFSET_STARBOARD_M` | `None` | Transducer position relative to the GPS antenna; `None` = measure from the survey |
+| `TRANSDUCER_OFFSET_FORWARD_M`, `TRANSDUCER_OFFSET_STARBOARD_M` | `None` | Physical antenna-to-transducer offsets in metres. Auto estimates unspecified components from reciprocal passes when there is sufficient evidence. |
 | `POSITION_SMOOTH_S` / `HEADING_SMOOTH_S` | `3.3` / `8.2` | Track and heading smoothing, in seconds |
 | `MIN_SPEED_MS` | `0.3` | Pings recorded below this speed are skipped |
 | `MAX_FILL_DISTANCE` | `2.0` | Gaps between pings larger than this (m) are left empty |
@@ -174,7 +168,7 @@ All parameters are defined at the top of `garmin_mosaic.py`. The defaults are me
 | `APPLY_DESTRIPE`, `DESTRIPE_WINDOW_S`, `DESTRIPE_MIN_EXTENT_M` | `True`, `5.0`, `5.0` | Stripe removal: an anomaly lasting less than half the window (seconds) along track *and* wider than the extent (metres) across track is a stripe |
 | `FILL_DROPOUTS`, `DROPOUT_DB` | `True`, `5.0` | Rebuild pings/ranges that lost signal |
 | `FILL_TRANSIENT_SHADOWS`, `TRANSIENT_MAX_S` | `True`, `0.2` | Rebuild dark streaks that come and go within this many seconds. Set `False` when looking for posts or pilings, whose shadows look the same |
-| `APPLY_SPECKLE_FILTER` | `True` | `False` switches both speckle averages below off and keeps every ping as recorded |
+| `APPLY_SPECKLE_FILTER` | `True` | Enable along-track beam and across-track speckle averaging. Nadir smoothing and signal repair have separate settings. |
 | `MULTILOOK_FACTOR` | `0.5` | Along-track speckle averaging, as a fraction of the beam footprint. `1.0` is smoother and coarser, `0` is off |
 | `ACROSS_SMOOTH_FACTOR`, `ACROSS_SMOOTH_MAX_M` | `0.5`, `0.25` | Across-track speckle averaging, as a fraction of the ping spacing, and its upper limit in metres. `0` is off |
 | `MOSAIC_SMOOTH_SIGMA_PX` | `0` | Extra smoothing of the finished mosaic, in pixels, for a softer picture |
@@ -194,38 +188,44 @@ The samples in an RSD file are logarithmic, and the unit has already applied mos
 
 ### Stripes and dropouts
 
-Waves and boat motion change the level of whole pings, most strongly at far range, and now and then a ping loses the bottom altogether. These show up as stripes at right angles to the track. A stripe is short along the track and long across it; real seabed patches are not, so stripes can be measured against the neighbouring pings and removed without flattening the seabed. Samples that lost too much signal to be corrected are replaced by their neighbours and carry almost no weight in the mosaic, so an overlapping line fills them with real data.
+Boat motion can affect much of a ping at once. The destriper estimates broad, short-lived level changes against neighboring pings. A real feature with this shape can also trigger the correction. Where a dropout or transient shadow is repaired, the support raster records its contribution to the merged intensity.
 
 ### Resolution and speckle
 
-Every sidescan sample carries speckle: the echo from one kind of seabed varies by several dB from one sample to the next. Averaging reduces it, but only samples that look at the same piece of seabed can be averaged without losing detail. Along the track that is the beam footprint, which for a 2 degree beam is 0.35 m wide at 10 m range and 0.9 m at 25 m. Across the track the samples are about a centimetre apart, far closer than the 0.07 - 0.2 m between pings. The script averages over half a footprint along track and half a ping spacing across track and stops there, so what remains is the grain of the sonar itself.
+Pixel size sets the spacing of the output grid. The smallest features the recording can resolve also depend on the beam footprint, sample and ping spacing, and navigation accuracy. A 2° beam has a footprint about 0.35 m wide at 10 m slant range and 0.87 m at 25 m. A 5 cm output grid can represent that footprint across several pixels.
 
-Averaging further does give a smoother picture, but small features and narrow shadows thin out and the speckle that is left merges into blobs a few decimetres across, which reads as a coarser image. `MULTILOOK_FACTOR = 1.0` and `MOSAIC_SMOOTH_SIGMA_PX = 1` give that smoother look if it is wanted; `APPLY_SPECKLE_FILTER = False` shows every ping as recorded.
+By default the speckle filter uses a Gaussian width (FWHM) of half the beam footprint along track and half the ping spacing across track. `APPLY_SPECKLE_FILTER = False` turns off those two averages. Nadir smoothing, signal repair and mosaicking still follow their own settings.
 
-All filters along the track are sized in seconds or metres, never in pings, so a unit pinging 25 times a second is processed the same way as one pinging 12 times a second.
+Along-track smoothing and repair use neighbors within continuous runs of usable pings.
 
 ### Grey scale
 
-The 8-bit values are linear in dB. The range is taken from the finished mosaic: the typical seabed (the median) is placed at a mid grey, the scale is made wide enough that only the darkest 2 % and the brightest 0.5 % of the survey can clip, and it never spans less than 18 dB. A tighter stretch looks punchier at first sight, but it pushes ordinary seabed towards white, clips the bright faces of objects and leaves mainly the dark outlines of their shadows, so the mosaic starts to look like a line drawing; on a featureless survey it only amplifies speckle. To compare surveys, or to choose the range yourself, set `FIXED_STRETCH_LO` / `FIXED_STRETCH_HI`. Because the stored values are linear in dB, the contrast can also be changed freely in QGIS/ArcGIS afterwards.
+Intensity values 1–255 are linear in relative dB between the reported stretch limits. The default stretch uses the finished mosaic's median and the 2nd and 99.5th percentiles, with a minimum span of 18 dB. Set `FIXED_STRETCH_LO` and `FIXED_STRETCH_HI` to reuse a display scale. Each recording still has its own radiometric reference.
 
 ### Slant Range Correction
 
-Raw sidescan data is in slant range (acoustic travel time). Each ping is converted to ground range with its own altitude, which the unit records with every ping and which follows the bottom return to within a few centimetres. The water column is removed exactly at the first bottom return; the narrow strip under the boat that sidescan cannot see is filled from the first valid samples and carries very little weight.
+Auto checks up to 4,000 recorded depths per side against sidescan transitions within ±0.75 m of the recorded bottom. The report lists the number checked and matched, the signed median bias (first return minus recorded depth), and the 95th percentile of absolute differences. These statistics describe matched returns inside that window. Automatic bias correction requires at least 50 matches covering at least half the sample, with a consistent offset. Recorded mode uses valid recorded depths, with any explicitly configured depth offset. Sidescan mode uses bottom picks from the waveform.
 
 ### Mosaicking
 
-Each pair of neighbouring pings is drawn as a strip of small quadrilaterals, so there are no gaps to fill afterwards and no pile-up on the inside of turns. Every sample is shared between the four pixels around it, which keeps the picture free of the fine weave that appears when samples are simply dropped into the nearest pixel. Every pixel accumulates `weight x intensity` and `weight` from all the samples that reach it. The weight is low near nadir, at the edge of the beam, in rebuilt samples and where a turn compresses the swath, so overlapping lines contribute where they see the seabed best.
+`observation_support.tif` uses the same grid and valid pixels as merged intensity. Class 1 is observed (up to 1% estimated reconstruction), class 2 is reconstructed (at least 99%), and class 3 is mixed. Zero is no data.
+
+The estimate follows nadir fill and echo replacement through gridding and overlap weighting. During smoothing, a repaired location keeps at least its original repair share, and neighboring pixels inherit a share from the repaired inputs they average. Interpolation between two supported pings counts as observed. Toward a missing endpoint it counts increasingly as reconstructed.
+
+The report's `coverage` section gives pixel counts and hectares for each class. Their sum is the rendered footprint, also reported as `covered_ha` for compatibility.
+
+The processor draws a strip between consecutive usable pings whose separation stays within the fill limit. It distributes each sample to the four surrounding pixels and takes a weighted mean where samples overlap. Weights decrease near nadir, at the edge of the beam, for rebuilt samples, and where a turn compresses the swath.
 
 ### UTM Projection
 
-The UTM zone is detected from the positions in the file, so pixel sizes are true metres.
+The processor selects the UTM zone from the recorded positions. Pixel spacing and coverage area are calculated on that projected grid.
 
 ## Notes and Limits
 
 - **Heading is course over ground.** RSD files hold no compass heading. With a cross wind or current the boat crabs and features at far range are drawn slightly ahead of or behind their true position.
-- **Positions are only as good as the GPS.** After the transducer offset is applied, neighbouring lines of the sample survey still differ by up to about a metre, which is the drift of a recreational GPS between passes.
-- **Values are relative.** The rasters show backscatter relative to the survey's typical seabed, stretched to 8 bits; they are not calibrated dB. Use `FIXED_STRETCH_LO/HI` to compare surveys.
+- **Position accuracy depends on navigation.** Residual errors between passes can include GPS drift, heading error and timing differences.
+- **Values are survey-relative.** Angular and range responses are estimated separately for each survey. A common display stretch helps with visual inspection. Quantitative comparisons of backscatter between surveys require an independent common reference.
 - **The counts-per-dB scale** of Garmin samples is not documented; the value used reproduces the speckle statistics of the data.
-- **Rebuilt samples are interpolated**, not measured. They carry little weight wherever another line covers the same ground.
+- **Coverage includes reconstructed regions.** Nadir extension and repair can show a continuous image where the sonar could not directly observe the bottom. Use `observation_support.tif` to identify those regions.
 - **Level changes lasting more than a few seconds are kept.** The destriper only removes changes shorter than about 2.5 s, so that real seabed patches survive. In very shallow water (a metre or two under the transducer, where the outer swath is seen at grazing angles of only 5 - 10 degrees) the level of the outer swath can drift for longer than that, as if the beam were tilting by a degree or so, and shows as lighter and darker bands along the outer edge of a line. An overlapping line hides most of it; `SWATH_LIMIT_M` removes the rest.
 - **Where there is no echo, there is nothing to show.** Over soft mud at long range, or behind a drop-off, the seabed echo sinks into the noise. Such areas are drawn dark; because the boat rolls in waves their inner edge is jagged, and the far range beyond them shows amplified noise rather than seabed. Another line covering the same ground from closer in replaces them; on the outside of the outermost line nothing can. `SWATH_LIMIT_M` trims the outer swath if that is preferable.

@@ -11,21 +11,17 @@ Pipeline
    read from the start of each record's sample block (16-bit little-endian).
 2. Navigation: the positions of all channels are merged into one track,
    projected to UTM and smoothed; heading is the smoothed course.
-3. Altitude: the per-ping bottom depth recorded by the unit, checked against
-   the first seabed return in the sidescan data (which is tracked instead when
-   the file holds no depth).
+3. Altitude: validate recorded depths against each ping's range. In auto mode,
+   use a sidescan bottom pick on pings with missing or rejected depth.
 4. Radiometry in dB: the samples are log-encoded and already carry the unit's
    time-varied gain, so only the residual range law (cylindrical spreading +
    absorption for the recorded frequency / temperature) is applied, followed
    by an empirical angular response + range residual per side, removal of
    ping-to-ping stripes, and repair of pings that lost signal.
-5. Slant-to-ground range correction with the per-ping altitude; speckle
-   averaging kept inside the data's own resolution (a fraction of the beam
-   footprint along track and of the ping spacing across track), so the
-   fine grain of the record is preserved.
-6. Transducer position: the offset between the GPS antenna and the transducer
-   is measured by registering lines run in opposite directions (or taken from
-   the configuration) and applied to every ping.
+5. Slant-to-ground range correction with the per-ping altitude. Optional speckle
+   averaging follows the beam footprint along track and ping spacing across track.
+6. Apply configured antenna-to-transducer offsets. For an unknown offset,
+   register reciprocal lines to estimate an effective alignment for this survey.
 7. Quality-weighted mosaicking: every sample is drawn with a weight that
    favours good geometry, so overlapping lines blend instead of the first
    line simply winning.
@@ -33,8 +29,9 @@ Pipeline
 Outputs (in garmin_output_<name>/processed/)
 1. intensity.tif                         merged port+starboard backscatter mosaic
 2. port_intensity.tif / star_intensity.tif   individual sides
-3. texture.tif                           local roughness (std-dev of dB) of the mosaic
+3. texture.tif                           local standard deviation of mosaic brightness (dB)
 4. mosaic_report.json                    parameters decoded / measured / used
+5. observation_support.tif               observed, reconstructed and mixed coverage
 and garmin_output_<name>/meta/*.csv with the decoded per-ping metadata.
 All rasters are 8-bit (0 = no data), tiled, LZW-compressed, with overviews.
 Intensity is linear in dB with the typical seabed at a mid grey; the dB range
@@ -45,6 +42,7 @@ Usage
     python garmin_mosaic.py a.RSD b.RSD dir  # files and/or folders of .RSD files
 """
 
+from contextlib import ExitStack
 from dataclasses import asdict
 import datetime
 import json
@@ -117,11 +115,11 @@ STARBOARD_RANGE_SCALE = 1.0
 SWATH_LIMIT_M = MosaicSettings.swath_limit_m  # keep only ground ranges below this; None = all
 
 # Altitude of the transducer above the seabed, used for slant-range correction.
-#   "auto"     : recorded bottom depth, checked against the sidescan first return
-#   "recorded" : recorded bottom depth exactly as stored
+#   "auto"     : validate each depth and use a sidescan pick for unusable pings
+#   "recorded" : valid recorded depths, with any explicitly configured offset
 #   "sidescan" : track the first seabed return in the sidescan data itself
 ALTITUDE_SOURCE = MosaicSettings.altitude_source
-ALTITUDE_OFFSET_M = None          # metres added to the recorded depth; None = auto
+ALTITUDE_OFFSET_M = None          # added to recorded depth (m); auto may estimate a bias when unset
 NADIR_MARGIN_M = 0.05             # slant-range guard after the first bottom return
 NADIR_FILL = True                 # extend the first valid sample inward to the track line
 BLANKING_M = 0.15                 # ignore samples closer than this (transmit pulse)
@@ -137,9 +135,9 @@ PORT_HEADING_OFFSET_DEG = 0.0     # rotate a side's look direction (transducer m
 STARBOARD_HEADING_OFFSET_DEG = 0.0
 # Where the transducer sits relative to the recorded GPS position, in metres
 # (+forward / +starboard; a transom transducer is usually negative = behind the GPS).
-# None = measure it from the data by registering lines run in opposite directions
-# (0 is used when the survey has no such overlap). The measured values are printed
-# and saved in mosaic_report.json; type them in here to fix them for your boat.
+# None = estimate an effective correction for this survey from reciprocal lines,
+# using zero when the alignment is uncertain. Configure a measured installation
+# offset to reuse it across surveys.
 TRANSDUCER_OFFSET_FORWARD_M = MosaicSettings.offset_forward_m
 TRANSDUCER_OFFSET_STARBOARD_M = MosaicSettings.offset_starboard_m
 
@@ -171,7 +169,7 @@ TRANSIENT_MAX_S = 0.2                # ... and gone again within about this long
 # Speckle is averaged only as far as the data's own resolution allows: along track within
 # the beam footprint, across track up to the distance between pings. Anything wider trades
 # real detail for smoothness (raise the two factors if you prefer a smoother picture).
-APPLY_SPECKLE_FILTER = MosaicSettings.apply_speckle_filter  # False = every ping as recorded
+APPLY_SPECKLE_FILTER = MosaicSettings.apply_speckle_filter  # Controls beam and across-track averaging
 MULTILOOK_FACTOR = 0.5               # along-track averaging, as a fraction of the beam footprint
 ACROSS_SMOOTH_FACTOR = 0.5           # across-track averaging, as a fraction of the ping spacing
 ACROSS_SMOOTH_MAX_M = 0.25           # ... but never wider than this (metres)
@@ -226,7 +224,7 @@ BLOCK = 512                                # GeoTIFF block size (pixels)
 PROCESS_CHUNK = 1024                       # pings per processing block
 ALONG_REACH_M = 1.8                        # longest along-track smoothing / rebuilding distance
 
-# antenna-to-transducer offset measurement
+# effective survey offsets from reciprocal-line registration
 OFFSET_MAX_M = 8.0                # largest along-track |offset| searched for
 OFFSET_MAX_ACROSS_M = 2.0         # largest sideways |offset| searched for
 OFFSET_PIXEL_M = 0.5              # working resolution of the registration
@@ -236,6 +234,8 @@ OFFSET_SMOOTH_M = 0.5             # band-pass of the images that are registered
 OFFSET_HIGHPASS_M = 10.0
 OFFSET_MIN_OVERLAP_M2 = 1500.0
 OFFSET_MIN_CORRELATION = 0.08
+OFFSET_MAX_COMPETING_RATIO = 0.90  # another distinct peak this strong makes the shift ambiguous
+OFFSET_MAX_DISTANT_RATIO = 0.98    # nearly equal scores beyond the positional tolerances indicate a ridge
 OFFSET_HALF_TOLERANCE_M = 1.0     # along-track agreement required between survey halves
 OFFSET_HALF_TOLERANCE_ACROSS_M = 0.5
 
@@ -789,95 +789,156 @@ class Track:
 # ALTITUDE
 # =============================================================================
 
-def clean_altitude(depth_m, max_range_m):
-    """Despike / gap-fill the recorded bottom depth. Returns (altitude, usable fraction)."""
-    d = np.asarray(depth_m, dtype=np.float64).copy()
-    ok = np.isfinite(d) & (d > 0.2) & (d < 0.95 * max_range_m)
-    frac = float(ok.mean()) if d.size else 0.0
-    if ok.sum() < 10:
-        return np.full(d.size, np.nan), frac
-    grid = np.arange(d.size)
-    filled = np.interp(grid, grid[ok], d[ok])
-    med = median_filter(filled, size=9, mode="nearest")
-    spike = np.abs(filled - med) > np.maximum(0.25, 0.10 * med)
-    filled[spike] = med[spike]
-    return filled, frac
+def _valid_altitude(depth, max_range):
+    return np.isfinite(depth) & (depth > 0.2) & (depth + NADIR_MARGIN_M < max_range)
 
 
-def first_return_range(raw, r0, dr, lo_m, hi_m, width=16):
-    """Slant range of the strongest dark-to-bright step (water column -> seabed) per ping.
+def _altitude_runs(valid, breaks):
+    """Contiguous usable pings within a navigation leg and sample-range setting."""
+    if not valid.size:
+        return []
+    starts = valid & (breaks | np.r_[True, ~valid[:-1]])
+    ends = valid & np.r_[breaks[1:] | ~valid[1:], True]
+    return zip(np.flatnonzero(starts), np.flatnonzero(ends) + 1)
 
-    raw: (pings, samples) float array. lo_m / hi_m: per-ping search limits.
-    Returns (range_m, contrast) with range NaN where no step was found.
-    """
+
+def first_return_range(raw, r0, dr, lo_m, hi_m, width=16, sample_counts=None):
+    """Find a dark-to-bright step that stands above range and local echo variability."""
     n, ns = raw.shape
     w = int(min(width, max(2, ns // 16)))
+    if ns < 2 * w:
+        return np.full(n, np.nan), np.full(n, np.nan)
     cs = np.zeros((n, ns + 1), dtype=np.float64)
     np.cumsum(raw, axis=1, out=cs[:, 1:])
-    # step[c] compares the w samples after boundary c with the w samples before it
     step = (cs[:, 2 * w:] - 2.0 * cs[:, w:-w] + cs[:, :-2 * w]) / w
     c = np.arange(w, ns - w + 1)[None, :]
     rng = r0[:, None] + c * dr[:, None]
-    step[(rng < lo_m[:, None]) | (rng > hi_m[:, None])] = -np.inf
-    best = np.argmax(step, axis=1)
-    rows = np.arange(n)
-    contrast = step[rows, best]
-    out = rng[rows, best].astype(np.float64)
-    out[~np.isfinite(contrast)] = np.nan
+    valid = (rng >= lo_m[:, None]) & (rng <= hi_m[:, None]) & np.isfinite(step)
+    if sample_counts is not None:
+        valid &= c + w <= sample_counts[:, None]
+    out = np.full(n, np.nan)
+    contrast = np.full(n, np.nan)
+    rows = np.flatnonzero(valid.any(axis=1))
+    if rows.size:
+        candidates = np.where(valid[rows], step[rows], np.nan)
+        best = np.nanargmax(candidates, axis=1)
+        peak = candidates[np.arange(rows.size), best]
+        # A sharp bottom produces a triangular response over 2*w nearby step
+        # positions. Those positions belong to the candidate, not the background.
+        elsewhere = valid[rows] & (np.abs(np.arange(step.shape[1]) - best[:, None]) >= w)
+        enough = elsewhere.sum(axis=1) >= 4
+        baseline = np.zeros(rows.size)
+        spread = np.zeros(rows.size)
+        if enough.any():
+            other = np.where(elsewhere[enough], candidates[enough], np.nan)
+            baseline[enough] = np.nanmedian(other, axis=1)
+            spread[enough] = 1.4826 * np.nanmedian(np.abs(other - baseline[enough, None]), axis=1)
+        samples = (best + w)[:, None] + np.arange(w)
+        before = raw[rows[:, None], samples - w]
+        after = raw[rows[:, None], samples]
+        stderr = np.sqrt((before.var(axis=1, ddof=1) + after.var(axis=1, ddof=1)) / w)
+        # A noise-only trace also has a strongest positive change. Compare it with
+        # typical competing steps and with uncertainty in these two local means.
+        found = (peak > 5 * stderr) & (peak > np.maximum(0, baseline) + 5 * spread)
+        out[rows[found]] = rng[rows[found], best[found]]
+        contrast[rows[found]] = peak[found]
     return out, contrast
 
 
-def altitude_offset_from_sidescan(wf, r0, dr, alt):
-    """Median difference between the sidescan first return and the recorded depth."""
-    n = wf.shape[0]
-    step = max(1, n // 4000)
-    sel = np.arange(0, n, step)
-    raw = wf[sel].astype(np.float32)
-    rng, contrast = first_return_range(raw, r0[sel], dr[sel], alt[sel] - 0.75, alt[sel] + 0.75)
-    diff = rng - alt[sel]
-    ok = np.isfinite(diff) & (contrast > 0)
-    if ok.sum() < 50:
-        return 0.0, float("nan"), 0
-    med = float(np.median(diff[ok]))
-    mad = float(1.4826 * np.median(np.abs(diff[ok] - med)))
-    return med, mad, int(ok.sum())
+def first_return_check(wf, r0, dr, ns, depth):
+    """Summarise sampled first-return residuals relative to valid recorded depths."""
+    rows = np.flatnonzero(np.isfinite(depth))
+    if rows.size > 4000:
+        rows = rows[np.linspace(0, rows.size - 1, 4000, dtype=int)]
+    diffs = []
+    for block in range(0, rows.size, 512):
+        i = rows[block:block + 512]
+        picked, _ = first_return_range(wf[i], r0[i], dr[i], depth[i] - 0.75,
+                                       depth[i] + 0.75, sample_counts=ns[i])
+        diff = picked - depth[i]
+        diffs.extend(diff[np.isfinite(diff)])
+    count = len(diffs)
+    enough = count >= 50 and count >= 0.5 * rows.size
+    check = {"search_half_width_m": 0.75, "sampled_pings": int(rows.size), "matched_pings": count,
+             "status": "sufficient matches" if enough else "insufficient matches",
+             "signed_median_m": None, "absolute_p95_m": None, "scaled_mad_m": None}
+    if count:
+        diff = np.asarray(diffs)
+        med = np.median(diff)
+        check.update(signed_median_m=float(med), absolute_p95_m=float(np.percentile(np.abs(diff), 95)),
+                     scaled_mad_m=float(1.4826 * np.median(np.abs(diff - med))))
+    return check
 
 
-def altitude_from_sidescan(wf, r0, dr, max_range):
-    """Fallback altitude: track the first seabed return in the sidescan data.
-
-    Two passes: a heavily smoothed track that cannot be fooled by fish or noise, then a
-    per-ping search close to it so that wave heave (which moves the first return by
-    several centimetres from ping to ping) is followed rather than averaged away.
-    """
-    n = wf.shape[0]
+def altitude_from_sidescan(wf, r0, dr, max_range, ns):
+    """Track the seabed within one contiguous run, requiring a return on the ping itself."""
+    n = len(wf)
     coarse = np.full(n, np.nan)
-    chunks = [(a, min(n, a + 4000)) for a in range(0, n, 4000)]
-    for a, b in chunks:
-        lo, hi = max(0, a - 8), min(n, b + 8)
-        raw = uniform_filter1d(wf[lo:hi].astype(np.float32), size=9, axis=0, mode="nearest")
-        raw = raw[a - lo:a - lo + (b - a)]
-        rng, _ = first_return_range(raw, r0[a:b], dr[a:b],
-                                    np.full(b - a, max(0.4, BLANKING_M + 0.1)),
-                                    0.6 * max_range[a:b], width=24)
-        coarse[a:b] = rng
-    ok = np.isfinite(coarse)
-    if ok.sum() < 10:
-        return coarse
-    grid = np.arange(n)
-    coarse = median_filter(np.interp(grid, grid[ok], coarse[ok]), size=31, mode="nearest")
+    alt = np.full(n, np.nan)
+    minimum = max(0.2, BLANKING_M)
+    for a in range(0, n, 512):
+        b = min(n, a + 512)
+        lo, hi = max(0, a - 4), min(n, b + 4)
+        smoothed = uniform_filter1d(wf[lo:hi].astype(np.float32), 9, axis=0, mode="nearest")
+        coarse[a:b], _ = first_return_range(smoothed[a - lo:b - lo], r0[a:b], dr[a:b], np.full(b - a, minimum),
+                                            max_range[a:b] - NADIR_MARGIN_M, width=24, sample_counts=ns[a:b])
+    # A missing return breaks the track. The neighbourhood guides the finer search
+    # but cannot supply an altitude on a ping without its own positive return.
+    for start, end in _runs(np.flatnonzero(np.isfinite(coarse))):
+        guide = median_filter(coarse[start:end], size=31, mode="nearest")
+        for a in range(start, end, 512):
+            b = min(a + 512, end)
+            centre = guide[a - start:b - start]
+            reach = np.maximum(0.4, 0.15 * centre)
+            alt[a:b], _ = first_return_range(wf[a:b], r0[a:b], dr[a:b], np.maximum(centre - reach, minimum),
+                                             np.minimum(centre + reach, max_range[a:b] - NADIR_MARGIN_M),
+                                             width=10, sample_counts=ns[a:b])
+    return alt
 
-    alt = coarse.copy()
-    for a, b in chunks:
-        lo, hi = max(0, a - 2), min(n, b + 2)
-        raw = uniform_filter1d(wf[lo:hi].astype(np.float32), size=3, axis=0, mode="nearest")
-        raw = raw[a - lo:a - lo + (b - a)]
-        reach = np.maximum(0.4, 0.15 * coarse[a:b])
-        rng, _ = first_return_range(raw, r0[a:b], dr[a:b], np.maximum(coarse[a:b] - reach, 0.3),
-                                    coarse[a:b] + reach, width=10)
-        found = np.isfinite(rng)
-        alt[a:b][found] = rng[found]
-    return median_filter(alt, size=5, mode="nearest")
+
+def resolve_altitudes(wf, side, sel, source, configured_offset):
+    """Resolve each eligible ping from its recorded depth or its own sidescan return."""
+    raw = side["depth"][sel]
+    maximum = side["max_range"][sel]
+    r0, dr, ns = side["r0"][sel], side["dr"][sel], side["ns"][sel]
+    recorded = np.where(_valid_altitude(raw, maximum), raw, np.nan)
+    dt = np.diff(side["t"][sel])
+    changes = np.any(np.diff(side["group_key"][sel], axis=0) != 0, axis=1)
+    breaks = np.r_[True, (np.diff(sel) != 1) | (dt < 0) | (dt > 0.5) | changes]
+    spikes = 0
+    check = None
+    offset = 0.0
+    offset_source = "none"
+    if source == "auto":
+        for a, b in _altitude_runs(np.isfinite(recorded), breaks):
+            d = recorded[a:b]
+            local = median_filter(d, size=9, mode="nearest")
+            anomalous = np.abs(d - local) > np.maximum(0.25, 0.10 * local)
+            spikes += int(anomalous.sum())
+            d[anomalous] = np.nan
+        check = first_return_check(wf, r0, dr, ns, recorded)
+        if (check["status"] == "sufficient matches" and abs(check["signed_median_m"]) > 0.08
+                and check["scaled_mad_m"] < 0.15):
+            offset = check["signed_median_m"]
+            offset_source = "first-return check"
+    if source != "sidescan" and configured_offset is not None:
+        offset = float(configured_offset)
+        offset_source = "configured"
+    alt = recorded + offset
+    alt[~_valid_altitude(alt, maximum)] = np.nan
+    if source == "sidescan":
+        alt.fill(np.nan)
+    from_recorded = int(np.isfinite(alt).sum())
+    if source != "recorded":
+        for a, b in _altitude_runs(~np.isfinite(alt), breaks):
+            alt[a:b] = altitude_from_sidescan(wf[a:b], r0[a:b], dr[a:b], maximum[a:b], ns[a:b])
+        alt[~_valid_altitude(alt, maximum)] = np.nan
+    missing = int(np.isnan(alt).sum())
+    sources = {"recorded_pings": from_recorded, "sidescan_pings": len(alt) - missing - from_recorded,
+               "unresolved_pings": missing, "recorded_spikes_rejected": spikes,
+               "recorded_offset_m": offset, "recorded_offset_source": offset_source,
+               "first_return_check": check}
+    return alt, sources
 
 
 # =============================================================================
@@ -1135,7 +1196,8 @@ def estimate_stripes(seg_mean, seg_len_m, window, min_extent_m):
     # shrink corrections that are within the estimation noise
     noise = 1.4826 * float(np.median(np.abs(hp[valid]))) if valid.any() else 1.0
     tau = 2.0 * 1.25 * noise / math.sqrt(wr)
-    stripe = stripe * stripe ** 2 / (stripe ** 2 + tau ** 2)
+    denominator = stripe ** 2 + tau ** 2
+    stripe = np.divide(stripe ** 3, denominator, out=np.zeros_like(stripe), where=denominator > 0)
     return np.clip(stripe, -18.0, 12.0).astype(np.float32)
 
 
@@ -1164,19 +1226,35 @@ def transient_shadow_mask(g, has, box_bins, run_bins, drop_db, half_pings=2):
     return (runs > 0) & has
 
 
+def dropout_trust(stripe_db, threshold_db):
+    """Only an attenuation is evidence of a signal dropout."""
+    return 1.0 / (1.0 + (np.minimum(stripe_db, 0.0) / threshold_db) ** 4)
+
+
+def apply_repair(g, requested, has, near_num, near_weight, wide_num, wide_weight):
+    """Blend supported neighbor estimates and return the amount actually replaced."""
+    near_ok, wide_ok = near_weight > 0.05, wide_weight > 0.05
+    near_share = np.where(near_ok, np.clip(near_weight / 0.1, 0.0, 1.0), 0.0)
+    near_share = np.where(wide_ok, near_share, 1.0)
+    neighbor = (near_share * near_num / np.maximum(near_weight, 1e-6)
+                + (1.0 - near_share) * wide_num / np.maximum(wide_weight, 1e-6))
+    blend = np.where(has & (near_ok | wide_ok), requested, 0.0)
+    return (1.0 - blend) * g + blend * neighbor, blend
+
+
 # =============================================================================
 # GRIDDING
 # =============================================================================
 
 class TileAccumulator:
-    """Sparse (tiled) accumulator of sum(w*I) and sum(w) on the output grid."""
+    """Sparse sums of weighted intensity, total weight and reconstructed weight."""
 
     def __init__(self, height, width):
         self.height = int(height)
         self.width = int(width)
         self.tiles = {}
 
-    def add_window(self, row0, col0, num, den):
+    def add_window(self, row0, col0, num, den, repaired=None):
         h, w = num.shape
         for ty in range(row0 // TILE, (row0 + h - 1) // TILE + 1):
             ra, rb = max(row0, ty * TILE), min(row0 + h, (ty + 1) * TILE)
@@ -1187,17 +1265,19 @@ class TileAccumulator:
                     continue
                 tile = self.tiles.get((ty, tx))
                 if tile is None:
-                    tile = np.zeros((2, TILE, TILE), dtype=np.float32)
+                    tile = np.zeros((3, TILE, TILE), dtype=np.float32)
                     self.tiles[(ty, tx)] = tile
                 rs = slice(ra - ty * TILE, rb - ty * TILE)
                 cs = slice(ca - tx * TILE, cb - tx * TILE)
                 tile[0, rs, cs] += num[ra - row0:rb - row0, ca - col0:cb - col0]
                 tile[1, rs, cs] += d
+                if repaired is not None:
+                    tile[2, rs, cs] += repaired[ra - row0:rb - row0, ca - col0:cb - col0]
 
-    def read(self, row0, col0, h, w):
-        """(num, den) for an arbitrary window; zeros outside the data."""
-        num = np.zeros((h, w), dtype=np.float32)
-        den = np.zeros((h, w), dtype=np.float32)
+    def read(self, row0, col0, h, w, with_support=False):
+        """Weighted sums for an arbitrary window, with zeros outside the data."""
+        bands = 3 if with_support else 2
+        sums = np.zeros((bands, h, w), dtype=np.float32)
         any_data = False
         for ty in range(max(row0, 0) // TILE, (row0 + h - 1) // TILE + 1):
             ra, rb = max(row0, ty * TILE), min(row0 + h, (ty + 1) * TILE)
@@ -1212,13 +1292,12 @@ class TileAccumulator:
                     continue
                 rs = slice(ra - ty * TILE, rb - ty * TILE)
                 cs = slice(ca - tx * TILE, cb - tx * TILE)
-                num[ra - row0:rb - row0, ca - col0:cb - col0] = tile[0, rs, cs]
-                den[ra - row0:rb - row0, ca - col0:cb - col0] = tile[1, rs, cs]
+                sums[:, ra - row0:rb - row0, ca - col0:cb - col0] = tile[:bands, rs, cs]
                 any_data = True
-        return num, den, any_data
+        return (*sums, any_data)
 
     def memory_mb(self):
-        return len(self.tiles) * 2 * TILE * TILE * 4 / 1e6
+        return len(self.tiles) * 3 * TILE * TILE * 4 / 1e6
 
 
 class Grid:
@@ -1234,7 +1313,7 @@ class Grid:
         self.transform = from_origin(self.e0, self.n0, res, res)
 
 
-def _accumulate(acc, grid, e, n, wv, gv):
+def _accumulate(acc, grid, e, n, wv, gv, repaired_weight):
     """Add samples at map positions (e, n) to the accumulator.
 
     Every sample is shared between the four pixels around it (bilinear weights). Dropping
@@ -1249,6 +1328,7 @@ def _accumulate(acc, grid, e, n, wv, gv):
     if not keep.any():
         return
     fx, fy, col, row, wv, gv = fx[keep], fy[keep], col[keep], row[keep], wv[keep], gv[keep]
+    repaired_weight = repaired_weight[keep]
     ax = (fx - col).astype(np.float32)
     ay = (fy - row).astype(np.float32)
     bx = 1.0 - ax
@@ -1260,14 +1340,16 @@ def _accumulate(acc, grid, e, n, wv, gv):
     lin = (row - r0) * wd + (col - c0)
     num = np.zeros(h * wd, dtype=np.float64)
     den = np.zeros(h * wd, dtype=np.float64)
+    repairs = np.zeros(h * wd, dtype=np.float64)
     for shift, share in ((0, bx * by), (1, ax * by), (wd, bx * ay), (wd + 1, ax * ay)):
         idx = lin + shift
         num += np.bincount(idx, weights=gv * share, minlength=h * wd)
         den += np.bincount(idx, weights=wv * share, minlength=h * wd)
-    acc.add_window(r0, c0, num.reshape(h, wd).astype(np.float32), den.reshape(h, wd).astype(np.float32))
+        repairs += np.bincount(idx, weights=repaired_weight * share, minlength=h * wd)
+    acc.add_window(r0, c0, num.reshape(h, wd), den.reshape(h, wd), repairs.reshape(h, wd))
 
 
-def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, first, k_sub, y_c, area):
+def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, repaired, first, k_sub, y_c, area):
     """Rasterise the quads between consecutive pings `first` and `first + 1`.
 
     Each quad is sampled k_sub times along track (bilinear in both value and
@@ -1286,7 +1368,13 @@ def splat_pairs(acc, grid, pe, pn, ux, uy, wg, w, first, k_sub, y_c, area):
     a = area[:, None, :] / k_sub
     wv = ((1.0 - t32) * w[first][:, None, :] + t32 * w[nxt][:, None, :]) * a
     gv = ((1.0 - t32) * wg[first][:, None, :] + t32 * wg[nxt][:, None, :]) * a
-    _accumulate(acc, grid, e.reshape(-1), n.reshape(-1), wv.reshape(-1), gv.reshape(-1))
+    rw = ((1.0 - t32) * repaired[first][:, None, :] + t32 * repaired[nxt][:, None, :]) * a
+    # A quad with only one valid endpoint extends that ping into an unsupported
+    # interval. Its inferred share increases linearly toward the missing endpoint.
+    if np.any(w[first] == 0) or np.any(w[nxt] == 0):
+        missing = (1.0 - t32) * (w[first][:, None, :] == 0) + t32 * (w[nxt][:, None, :] == 0)
+        rw += (wv - rw) * missing
+    _accumulate(acc, grid, e.reshape(-1), n.reshape(-1), wv.reshape(-1), gv.reshape(-1), rw.reshape(-1))
 
 
 def _runs(sorted_idx):
@@ -1299,12 +1387,40 @@ def _runs(sorted_idx):
     return [(int(sorted_idx[s]), int(sorted_idx[e - 1]) + 1) for s, e in zip(starts, stops)]
 
 
-def splat_single(acc, grid, pe, pn, ux, uy, wg, w, rows, y_c, area):
+def smooth_along(arr, sig):
+    """Average adjacent pings using range-dependent Gaussian widths in ping units."""
+    out = arr.copy()
+    active = sig >= 0.3
+    band = np.round(np.log(np.maximum(sig, 0.3)) / math.log(1.25)).astype(int)
+    for bid in np.unique(band[active]):
+        for c0, c1 in _runs(np.flatnonzero(active & (band == bid))):
+            sigma = float(np.mean(sig[c0:c1]))
+            out[:, c0:c1] = gaussian_filter1d(arr[:, c0:c1], sigma, axis=0,
+                                              mode="nearest", truncate=3.0)
+    return out
+
+
+def joined_ping_pairs(selected, times, distances, median_interval):
+    """Garmin may give consecutive pings the same timestamp on a continuous line."""
+    dt = np.diff(times)
+    return ((np.diff(selected) == 1) & (dt >= 0) & (dt < max(4.0 * median_interval, 0.5))
+            & (distances <= MAX_FILL_DISTANCE))
+
+
+def processing_chunks(sections, chunk_size, halo):
+    """Yield core and halo bounds, clipping each halo to its own continuous ping section."""
+    for start, stop in sections:
+        for a in range(start, stop, chunk_size):
+            b = min(a + chunk_size, stop)
+            yield a, b, max(start, a - halo), min(stop, b + halo)
+
+
+def splat_single(acc, grid, pe, pn, ux, uy, wg, w, repaired, rows, y_c, area):
     """Rasterise individual pings (no neighbour to interpolate to)."""
     e = pe[rows][:, None] + ux[rows][:, None] * y_c[None, :]
     n = pn[rows][:, None] + uy[rows][:, None] * y_c[None, :]
     _accumulate(acc, grid, e.reshape(-1), n.reshape(-1), (w[rows] * area).reshape(-1),
-                (wg[rows] * area).reshape(-1))
+                (wg[rows] * area).reshape(-1), (repaired[rows] * area).reshape(-1))
 
 
 # =============================================================================
@@ -1351,54 +1467,55 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     """
     t_start = time.time()
     nav = side["nav"]
-    alt_all, depth_fraction = clean_altitude(side["depth"], np.nanmedian(side["max_range"]))
     source = settings.altitude_source
-    use_sidescan_alt = source == "sidescan" or (source == "auto" and depth_fraction < 0.5)
-    alt_ok = np.isfinite(alt_all) | use_sidescan_alt
-
-    keep = nav["valid"] & (nav["speed"] >= MIN_SPEED_MS) & side["range_ok"] & alt_ok
+    keep = nav["valid"] & (nav["speed"] >= MIN_SPEED_MS) & side["range_ok"]
     n_slow = int((nav["valid"] & (nav["speed"] < MIN_SPEED_MS)).sum())
-    if keep.sum() < 20:
-        print(f"  {side_name}: not enough usable pings ({int(keep.sum())}); side skipped")
-        return None
     sel = np.flatnonzero(keep)
+    if sel.size < 20:
+        print(f"  {side_name}: not enough usable pings ({sel.size}); side skipped")
+        return None
     wf, good = load_samples(mm, rec, side["idx"][sel], side_name)
     if not good.all():
-        wf = wf[good]
-        sel = sel[good]
-    n = sel.size
-    r0 = side["r0"][sel]
-    dr = side["dr"][sel]
-    ns = side["ns"][sel]
+        wf, sel = wf[good], sel[good]
+    if not sel.size:
+        print(f"  {side_name}: no intact sonar pings; side skipped")
+        return None
+
+    # ---- altitude -----------------------------------------------------------
+    alt, depth_info = resolve_altitudes(wf, side, sel, source, ALTITUDE_OFFSET_M)
+    check = depth_info["first_return_check"]
+    if check is not None:
+        med = check["signed_median_m"]
+        report[f"{side_name.lower()}_first_return_minus_depth_m"] = med
+        msg = f"{check['matched_pings']} matches / {check['sampled_pings']} checked"
+        if med is not None:
+            msg += f", signed median {med:+.3f} m, absolute P95 {check['absolute_p95_m']:.3f} m"
+        print(f"  {side_name} first-return check: {msg} ({check['status']})")
+    if depth_info["sidescan_pings"] and depth_info["recorded_pings"]:
+        alt_note = "recorded depth with sidescan fallback"
+    elif depth_info["sidescan_pings"]:
+        alt_note = "tracked from sidescan first return"
+    else:
+        alt_note = "recorded bottom depth"
+    if depth_info["recorded_offset_m"]:
+        alt_note += f" ({depth_info['recorded_offset_m']:+.3f} m offset)"
+    usable = np.isfinite(alt)
+    n = int(usable.sum())
+    if n < 20:
+        report[side_name.lower()] = {"channel_id": chan_info["channel_id"], "pings_used": 0,
+                                     "pings_total": int(side["n_total"]), "altitude": depth_info}
+        print(f"  {side_name}: only {n} pings with usable altitude; side skipped")
+        return None
+    if not usable.all():
+        wf, sel, alt = wf[usable], sel[usable], alt[usable]
+    r0, dr, ns = side["r0"][sel], side["dr"][sel], side["ns"][sel]
     max_range = side["max_range"][sel]
     t = side["t"][sel]
     pe, pn = nav["e"][sel], nav["n"][sel]
     heading = nav["heading"][sel]
     curvature = nav["curvature"][sel]
     print(f"  {side_name}: {n} of {side['n_total']} pings used "
-          f"({n_slow} below {MIN_SPEED_MS} m/s, {side['n_total'] - n - n_slow} other)")
-
-    # ---- altitude -----------------------------------------------------------
-    alt_note = "recorded bottom depth"
-    if use_sidescan_alt:
-        alt = altitude_from_sidescan(wf, r0, dr, max_range)
-        alt_note = "tracked from sidescan first return"
-    else:
-        alt = alt_all[sel].copy()
-        alt_offset = 0.0
-        if ALTITUDE_OFFSET_M is not None:
-            alt_offset = float(ALTITUDE_OFFSET_M)
-            alt_note += f" {alt_offset:+.2f} m (configured)"
-        elif source == "auto":
-            med, mad, cnt = altitude_offset_from_sidescan(wf, r0, dr, alt)
-            report[f"{side_name.lower()}_first_return_minus_depth_m"] = round(med, 3)
-            if cnt and abs(med) > 0.08 and mad < 0.15:
-                alt_offset = med
-                alt_note += f" {alt_offset:+.2f} m (matched to sidescan first return)"
-            else:
-                alt_note += f" (first return agrees within {abs(med) * 100:.0f} cm)"
-        alt = alt + alt_offset
-    alt = np.clip(alt, 0.2, None)
+          f"({n_slow} below {MIN_SPEED_MS} m/s, {depth_info['unresolved_pings']} without altitude)")
     print(f"  {side_name} altitude: {alt_note}; {np.min(alt):.2f}-{np.max(alt):.2f} m, "
           f"median {np.median(alt):.2f} m")
 
@@ -1417,6 +1534,11 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     stripe = np.zeros((n, n_seg), dtype=np.float32)
     med_dt = float(np.median(np.diff(t))) if n > 1 else 0.1
     med_dt = min(max(med_dt, 0.005), 5.0)
+    step = np.hypot(np.diff(pe), np.diff(pn))
+    med_step = max(float(np.median(step)) if n > 1 else 0.2, 0.01)
+    joined = joined_ping_pairs(sel, t, step, med_dt)
+    edges = np.r_[0, np.flatnonzero(~joined) + 1, n]
+    sections = list(zip(edges[:-1], edges[1:]))
     destripe_win = max(15, int(round(DESTRIPE_WINDOW_S / med_dt))) | 1
     if settings.apply_destripe and n > 2 * destripe_win:
         seg_mean = np.full((n, n_seg), np.nan, dtype=np.float32)
@@ -1430,14 +1552,17 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
                 m = np.nansum(z, axis=2) / np.maximum(cnt, 1)
             m[cnt < max(4, seg_len // 4)] = np.nan
             seg_mean[sl] = m
-        stripe = estimate_stripes(seg_mean, seg_len_m, destripe_win, DESTRIPE_MIN_EXTENT_M)
+        for start, stop in sections:
+            if stop - start > 2 * destripe_win:
+                stripe[start:stop] = estimate_stripes(seg_mean[start:stop], seg_len_m,
+                                                       destripe_win, DESTRIPE_MIN_EXTENT_M)
         del seg_mean
     # sample -> segment interpolation (same for every ping)
     seg_pos = np.clip((np.arange(width) + 0.5) / seg_len - 0.5, 0.0, n_seg - 1.0)
     seg_k0 = np.minimum(seg_pos.astype(np.int64), n_seg - 2)
     seg_w = (seg_pos - seg_k0).astype(np.float32)[None, :]
     drop_db = max(float(DROPOUT_DB), 0.5)
-    trust_all = 1.0 / (1.0 + (stripe / drop_db) ** 4)
+    trust_all = dropout_trust(stripe, drop_db)
     stripe_rms = float(np.sqrt(np.mean(stripe.astype(np.float64) ** 2)))
     dropout_pct = 100.0 * float(np.mean(trust_all < 0.5))
     print(f"  {side_name} stripes: rms {stripe_rms:.2f} dB; "
@@ -1459,12 +1584,6 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     ux = sign * np.cos(hdg)
     uy = -sign * np.sin(hdg)
 
-    step = np.hypot(np.diff(pe), np.diff(pn))
-    dt_ping = np.diff(t)
-    med_step = max(float(np.median(step)) if n > 1 else 0.2, 0.01)
-    # pings i and i+1 are joined unless there is a gap in the recording
-    joined = (dt_ping < max(4.0 * med_dt, 0.5)) & (step <= MAX_FILL_DISTANCE)
-
     bw = ALONG_TRACK_BEAMWIDTH_DEG
     if bw is None:
         bw = chan_info.get("beamwidth_along_deg") or 1.5
@@ -1484,28 +1603,15 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
     max_sigma = halo / 3.5
     shadow_half = int(min(max(round(TRANSIENT_MAX_S / med_dt), 1), halo // 2))
 
-    def smooth_along(arr, sig):
-        """Gaussian along track with a different sigma per ground-range bin (in bands)."""
-        out = arr.copy()
-        band = np.where(sig < 0.3, -1,
-                        np.round(np.log(np.maximum(sig, 0.3)) / math.log(1.25)).astype(int))
-        for bid in np.unique(band):
-            if bid < 0:
-                continue
-            cols = np.flatnonzero(band == bid)
-            for c0, c1 in _runs(cols):
-                out[:, c0:c1] = gaussian_filter1d(arr[:, c0:c1], float(np.mean(sig[c0:c1])),
-                                                  axis=0, mode="nearest", truncate=3.0)
-        return out
-
     shadow_box = max(3, int(round(min(0.75, 0.5 * TRANSIENT_MIN_LENGTH_M) / dy)))
     shadow_run = max(3, int(round(TRANSIENT_MIN_LENGTH_M / dy)) - shadow_box // 2 * 2)
     n_shadow = n_bins = 0
     wg_all = np.zeros((n, nb), dtype=np.float32)
     wm_all = np.zeros((n, nb), dtype=np.float32)
-    for a in _progress(range(0, n, PROCESS_CHUNK), f"  {side_name} processing"):
-        b = min(n, a + PROCESS_CHUNK)
-        lo, hi = max(0, a - halo), min(n, b + halo)
+    # Store fractions separately from the potentially very small mosaic weights.
+    repair_all = np.zeros((n, nb), dtype=np.float16)
+    chunks = list(processing_chunks(sections, PROCESS_CHUNK, halo))
+    for a, b, lo, hi in _progress(chunks, f"  {side_name} processing"):
         sl = slice(lo, hi)
         m = hi - lo
         z = rad.normalize(wf[sl], r0, dr, alt, ns, sl)
@@ -1547,22 +1653,24 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         g = np.where(has, isum / np.maximum(vsum, 1e-6), 0.0)
         mid_idx = np.clip(mid.astype(np.int64), 0, width - 1)
         s_bin = np.take_along_axis(s_full, mid_idx, axis=1)               # stripe level per ground bin
-        trust = 1.0 / (1.0 + (s_bin / drop_db) ** 4) if settings.apply_destripe else np.ones_like(g)
+        trust = dropout_trust(s_bin, drop_db) if settings.apply_destripe else np.ones_like(g)
         # share of every bin that is rebuilt from the pings around it
         rebuild = 1.0 - trust if FILL_DROPOUTS else np.zeros_like(g)
         del s_full, vsum, isum
+        if FILL_TRANSIENT_SHADOWS:
+            n_bins += int(has[a - lo:b - lo].sum())
         if FILL_TRANSIENT_SHADOWS and m > 2 * shadow_half + 2:
             shadow = transient_shadow_mask(g, has, shadow_box, shadow_run, float(TRANSIENT_DB), shadow_half)
             trust = np.where(shadow, 0.0, trust)
             rebuild = np.where(shadow, 1.0, rebuild)
             n_shadow += int(shadow[a - lo:b - lo].sum())
-            n_bins += int(has[a - lo:b - lo].sum())
             del shadow
 
         # ---- nadir: extend the first valid bins inward to the track line ----------
         first_valid = np.argmax(has, axis=1)
         rows = np.arange(m)
         any_valid = has[rows, first_valid]
+        repair_share = (has & (trust == 0)).astype(np.float32)
         if NADIR_FILL:
             take = np.minimum(first_valid[:, None] + np.arange(3)[None, :], nb - 1)
             tv = np.take_along_axis(has, take, axis=1)
@@ -1571,8 +1679,10 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
             g = np.where(inner, fill_val[:, None], g)
             trust = np.where(inner, trust[rows, first_valid][:, None], trust)
             rebuild = np.where(inner, rebuild[rows, first_valid][:, None], rebuild)
+            repair_share[inner] = 1.0
             has = has | inner
         wq = has * trust
+        supported = wq > 0
 
         # ---- along-track averaging: beam footprint, plus the strip under the boat ----
         spacing = max(float(np.median(step[lo:hi - 1])) if hi - lo > 2 else med_step, 0.02)
@@ -1583,11 +1693,15 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
             taper = np.clip(1.0 - (y_c - y_first) / (1.5 * y_first), 0.0, 1.0)
             sig = np.maximum(sig, taper * NADIR_SMOOTH_M / spacing / 2.355)
         sig = np.minimum(sig, max_sigma)
-        if m > 4 and np.any(sig >= 0.3):
+        if m > 1 and np.any(sig >= 0.3):
             gw = smooth_along(g * wq, sig)
             ws = smooth_along(wq, sig)
             ok = has & (ws > 0.02)
+            supported |= ok
             g = np.where(ok, gw / np.maximum(ws, 1e-6), g)
+            if repair_share.any():
+                donor_share = smooth_along(repair_share * wq, sig) / np.maximum(ws, 1e-6)
+                np.maximum(repair_share, donor_share, out=repair_share, where=ok)
             del gw
         else:
             ws = wq.copy()
@@ -1601,17 +1715,20 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
             wn = smooth_along(wq, near)
             gw = smooth_along(g * wq, wide)
             ww = smooth_along(wq, wide)
-            bg_ok = has & (ww > 0.05)
-            use_near = np.clip(wn / 0.1, 0.0, 1.0)
-            fill = use_near * gn / np.maximum(wn, 1e-6) + (1.0 - use_near) * gw / np.maximum(ww, 1e-6)
-            blend = np.where(bg_ok, rebuild, 0.0)
-            g = (1.0 - blend) * g + blend * np.where(bg_ok, fill, 0.0)
-            del gn, wn, gw, ww, fill
+            g, blend = apply_repair(g, rebuild, has, gn, wn, gw, ww)
+            repair_share += (1.0 - repair_share) * blend
+            supported |= blend > 0
+            del gn, wn, gw, ww, blend
+        # A rejected echo without suitable neighbors has no intensity estimate.
+        has = supported
         if across_sigma >= 0.4:
             hw = has.astype(np.float64)
             num = gaussian_filter1d(g * hw, across_sigma, axis=1, mode="constant", truncate=3.0)
             den = gaussian_filter1d(hw, across_sigma, axis=1, mode="constant", truncate=3.0)
             g = np.where(has, num / np.maximum(den, 1e-6), 0.0)
+            donor_share = gaussian_filter1d(repair_share * hw, across_sigma, axis=1,
+                                            mode="constant", truncate=3.0) / np.maximum(den, 1e-6)
+            np.maximum(repair_share, donor_share, out=repair_share, where=has)
             del hw, num, den
 
         # ---- mosaic weight: geometry x signal quality x turn compression ------------------
@@ -1628,12 +1745,14 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         core = slice(a - lo, b - lo)
         wg_all[a:b] = (wm * g)[core]
         wm_all[a:b] = wm[core]
+        repair_all[a:b] = np.clip(repair_share[core], 0.0, 1.0)
     del wf
     report[f"{side_name.lower()}"] = {
         "channel_id": chan_info["channel_id"],
         "pings_used": int(n),
         "pings_total": int(side["n_total"]),
         "altitude_source": alt_note,
+        "altitude": depth_info,
         "altitude_median_m": round(float(np.median(alt)), 3),
         "slant_range_m": round(float(np.median(max_range)), 3),
         "sample_spacing_m": round(float(np.median(dr)), 5),
@@ -1647,10 +1766,11 @@ def compute_side(mm, rec, side, side_name, sign, heading_offset_deg, chan_info, 
         "seconds": round(time.time() - t_start, 1),
     }
     if FILL_TRANSIENT_SHADOWS:
-        print(f"  {side_name} transient shadows: {100.0 * n_shadow / max(n_bins, 1):.2f}% of the swath rebuilt")
+        print(f"  {side_name} transient shadows: {100.0 * n_shadow / max(n_bins, 1):.2f}% of valid bins flagged")
     print(f"  {side_name} processed in {time.time() - t_start:.0f} s")
     return {
-        "name": side_name, "wg": wg_all, "wm": wm_all, "pe": pe, "pn": pn, "heading": heading,
+        "name": side_name, "wg": wg_all, "wm": wm_all, "repair_share": repair_all,
+        "pe": pe, "pn": pn, "heading": heading,
         "ux": ux, "uy": uy, "joined": joined, "y_c": y_c, "dy": dy, "med_step": med_step,
         "alt_median": float(np.median(alt)),
     }
@@ -1696,6 +1816,7 @@ def splat_side(prod, grid, forward_m, starboard_m):
         sl = slice(a, hi)
         pe_l, pn_l, ux_l, uy_l = te[sl], tn[sl], ux[sl], uy[sl]
         wg_l, wm_l = wg[sl], wm[sl]
+        repaired_l = prod["repair_share"][sl] * wm_l
         first_idx = np.arange(a, min(b, n - 1))
         if first_idx.size:
             de = (te[first_idx + 1] - te[first_idx])[:, None] + \
@@ -1712,14 +1833,14 @@ def splat_side(prod, grid, forward_m, starboard_m):
                 pick = np.flatnonzero(ok_pair & (k_need == kk))
                 for s0 in range(0, pick.size, 256):
                     p = pick[s0:s0 + 256]
-                    splat_pairs(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, loc[p], int(kk),
+                    splat_pairs(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, repaired_l, loc[p], int(kk),
                                 y_c, area[p])
             # isolated pings (recording gaps): draw them one nominal ping spacing wide
             lone = np.flatnonzero(~ok_pair)
             if lone.size:
-                splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, loc[lone], y_c, lone_area)
+                splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, repaired_l, loc[lone], y_c, lone_area)
         if b == n:
-            splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l,
+            splat_single(acc, grid, pe_l, pn_l, ux_l, uy_l, wg_l, wm_l, repaired_l,
                          np.array([n - 1 - a]), y_c, lone_area)
     print(f"  {prod['name']} gridded in {time.time() - t_start:.0f} s "
           f"({len(acc.tiles)} tiles, {acc.memory_mb():.0f} MB)")
@@ -1731,12 +1852,12 @@ def splat_side(prod, grid, forward_m, starboard_m):
 # =============================================================================
 # A feature is recorded when the *transducer* is abeam of it, but the file stores the
 # position of the GPS antenna. Lines run in opposite directions therefore draw the same
-# feature twice, 2 x offset apart. Registering the lines run one way against the lines
-# run the other way measures that offset without knowing anything about the boat.
+# feature twice, roughly 2 x offset apart. The registration measures an effective
+# correction for this survey. A timing lag also produces a shift along the track.
 #
 # Only overlaps seen with the same look direction are compared (e.g. the starboard side
 # of a northbound line with the port side of a southbound one): shadows then fall the
-# same way in both, and a crab angle (heading differing from course) cancels out.
+# same way in both.
 
 def _ncc_terms(a, mask_a, b, mask_b, k_rows, k_cols):
     """Pieces of the masked zero-mean cross-correlation of two images for small shifts.
@@ -1771,12 +1892,8 @@ def _ncc_terms(a, mask_a, b, mask_b, k_rows, k_cols):
     return cov, var_a, var_b, cnt
 
 
-def _registration_peak(terms, min_count):
-    """Best shift from pooled correlation terms.
-
-    Returns None or (row_shift, col_shift, correlation, contrast, interior); the shifts
-    are sub-pixel, contrast compares the peak with the rest of its along-track profile.
-    """
+def _registration_peak(terms, min_count, pixel_m):
+    """Find the best overlap-supported shift and check for other peaks in two dimensions."""
     cov = sum(t[0] for t in terms)
     var_a = sum(t[1] for t in terms)
     var_b = sum(t[2] for t in terms)
@@ -1799,16 +1916,50 @@ def _registration_peak(terms, min_count):
     d_col = j - k_cols + (vertex(c[i, j - 1], c[i, j], c[i, j + 1]) if 0 < j < c.shape[1] - 1 else 0.0)
     profile = c[:, j][ok[:, j]]
     contrast = float(c[i, j] - profile.min()) if profile.size > 4 else 0.0
-    return d_row, d_col, float(c[i, j]), contrast, interior
+
+    # Compare distinct local maxima beyond the main smoothing footprint,
+    # including alternatives on the search boundary.
+    neighborhood = maximum_filter1d(maximum_filter1d(c, 3, axis=0), 3, axis=1)
+    alternatives = ok & (c == neighborhood)
+    peak_radius = max(1, int(math.ceil(2 * OFFSET_SMOOTH_M / pixel_m)))
+    alternatives[max(0, i - peak_radius):i + peak_radius + 1,
+                 max(0, j - peak_radius):j + peak_radius + 1] = False
+    competitor = float(c[alternatives].max()) if alternatives.any() else None
+    # A nearly flat ridge may have just one local maximum. Check all supported
+    # shifts that imply a materially different boat-frame correction.
+    rows, cols = np.ogrid[:c.shape[0], :c.shape[1]]
+    far_forward = abs(rows - k_rows - d_row) * 0.5 * pixel_m > OFFSET_HALF_TOLERANCE_M
+    far_across = abs(cols - k_cols - d_col) * 0.5 * pixel_m > OFFSET_HALF_TOLERANCE_ACROSS_M
+    far = ok & (far_forward | far_across)
+    distant = float(c[far].max()) if far.any() else None
+    correlation = float(c[i, j])
+    reason = None
+    if correlation < OFFSET_MIN_CORRELATION:
+        reason = "weak correlation"
+    elif not interior:
+        reason = "peak at the edge of the search range"
+    elif competitor is not None and competitor >= OFFSET_MAX_COMPETING_RATIO * correlation:
+        reason = "ambiguous correlation peaks"
+    elif not (ok & far_forward).any() or not (ok & far_across).any():
+        reason = "insufficient supported shifts to confirm the peak width"
+    elif distant is not None and distant >= OFFSET_MAX_DISTANT_RATIO * correlation:
+        reason = "broad correlation peak with poorly constrained offsets"
+    elif contrast < 0.5 * correlation:
+        reason = "indistinct along-track correlation peak"
+    return {"row_shift": float(d_row), "col_shift": float(d_col), "correlation": correlation,
+            "contrast": contrast, "competing_correlation": None if competitor is None else round(competitor, 3),
+            "distant_correlation": None if distant is None else round(distant, 3),
+            "rejection": reason}
 
 
 def estimate_transducer_offset(products):
-    """Measure where the transducer sits relative to the recorded GPS position.
+    """Estimate the effective survey alignment from reciprocal lines.
 
     Returns (forward_m, starboard_m, info); either value is None when it could not be
     measured reliably (no lines run in opposite directions, featureless seabed, ...).
     """
-    info = {"method": "registration of lines run in opposite directions"}
+    info = {"method": "registration of lines run in opposite directions",
+            "interpretation": "Effective survey alignment can include timing and navigation bias."}
     prods = [p for p in products.values() if p is not None]
 
     def fail(reason):
@@ -1862,6 +2013,7 @@ def estimate_transducer_offset(products):
     width = int(math.ceil((hi_c - lo_c) / px)) + 1
     num = np.zeros((4, height * width))
     den = np.zeros((4, height * width))
+    sample_counts = np.zeros((4, height * width), dtype=np.float32)
     for p, image, j0, kb, nblk, yb, s0, c0, ds, dc in parts:
         j1 = j0 + nblk * kb
         n = image.size
@@ -1871,11 +2023,11 @@ def estimate_transducer_offset(products):
             if not (img_sel >= 0).any():
                 continue
             wm = p["wm"][sl, j0:j1]
-            ok = wm > 0
-            g = np.where(ok, p["wg"][sl, j0:j1] / np.where(ok, wm, 1.0), 0.0)
-            m = g.shape[0]
-            g_blk = g.reshape(m, nblk, kb).sum(axis=2, dtype=np.float64)
-            n_blk = ok.reshape(m, nblk, kb).sum(axis=2)
+            shape = (wm.shape[0], nblk, kb)
+            observed = ((wm > 0) & (p["repair_share"][sl, j0:j1] <= np.float32(SUPPORT_TOLERANCE))).reshape(shape)
+            g_blk = np.sum(p["wg"][sl, j0:j1].reshape(shape), axis=2, where=observed, dtype=np.float64)
+            w_blk = np.sum(wm.reshape(shape), axis=2, where=observed, dtype=np.float64)
+            n_blk = observed.sum(axis=2)
             row = np.floor((s0[sl, None] + ds[sl, None] * yb[None, :] - lo_s) / px).astype(np.int64)
             col = np.floor((c0[sl, None] + dc[sl, None] * yb[None, :] - lo_c) / px).astype(np.int64)
             flat = np.clip(row, 0, height - 1) * width + np.clip(col, 0, width - 1)
@@ -1886,21 +2038,26 @@ def estimate_transducer_offset(products):
                 f = flat[pick].ravel()
                 base, top = int(f.min()), int(f.max()) + 1
                 num[k, base:top] += np.bincount(f - base, weights=g_blk[pick].ravel())
-                den[k, base:top] += np.bincount(f - base, weights=n_blk[pick].ravel())
+                den[k, base:top] += np.bincount(f - base, weights=w_blk[pick].ravel())
+                sample_counts[k, base:top] += np.bincount(f - base, weights=n_blk[pick].ravel())
     num = num.reshape(4, height, width)
     den = den.reshape(4, height, width)
 
     # ---- band-passed dB images --------------------------------------------------------------
     first = parts[0][0]
     nominal = (px / max(first["med_step"], 0.02)) * (px / first["dy"])
-    mask = den >= max(4.0, 0.2 * nominal)
+    mask = sample_counts.reshape(4, height, width) >= max(4.0, 0.2 * nominal)
+    del sample_counts
     sig_lo = max(OFFSET_SMOOTH_M / px, 0.5)
     sig_hi = OFFSET_HIGHPASS_M / px
     band = np.zeros((4, height, width), dtype=np.float32)
     for k in range(4):
         m = mask[k].astype(np.float32)
-        db = np.where(mask[k], 10.0 * np.log10(np.maximum(num[k], 1e-9) / np.maximum(den[k], 1.0)),
-                      0.0).astype(np.float32)
+        db = np.ones_like(num[k], dtype=np.float32)
+        np.divide(num[k], den[k], out=db, where=mask[k])
+        np.maximum(db, 1e-9, out=db)
+        np.log10(db, out=db)
+        db *= 10.0
         fine = gaussian_filter(db, sig_lo) / np.maximum(gaussian_filter(m, sig_lo), 1e-3)
         fine = np.where(mask[k], fine, 0.0)
         coarse = gaussian_filter(fine, sig_hi) / np.maximum(gaussian_filter(m, sig_hi), 1e-3)
@@ -1925,20 +2082,18 @@ def estimate_transducer_offset(products):
             m_a[:row_lo] = False
             m_a[row_hi:] = False
             terms.append(_ncc_terms(band[ia], m_a, band[ib], mask[ib], k_rows, k_cols))
-        return _registration_peak(terms, min_count)
+        return _registration_peak(terms, min_count, px)
 
     peak = register(0, height, 0.5 * min_px)
     if peak is None:
         return fail("lines run in opposite directions do not overlap enough")
-    d_row, d_col, c_max, contrast, interior = peak
-    forward = 0.5 * d_row * px
-    starboard = 0.5 * d_col * px
+    forward = 0.5 * peak["row_shift"] * px
+    starboard = 0.5 * peak["col_shift"] * px
     info.update({"forward_estimate_m": round(forward, 2), "starboard_estimate_m": round(starboard, 2),
-                 "correlation": round(c_max, 3), "contrast": round(contrast, 3)})
-    if c_max < OFFSET_MIN_CORRELATION:
-        return fail(f"the two sets of lines do not correlate (peak {c_max:.2f}); featureless seabed?")
-    if not interior or contrast < 0.5 * c_max:
-        return fail("no distinct correlation peak inside the search range")
+                 "correlation": round(peak["correlation"], 3), "contrast": round(peak["contrast"], 3),
+                 "competing_correlation": peak["competing_correlation"], "distant_correlation": peak["distant_correlation"]})
+    if peak["rejection"]:
+        return fail(peak["rejection"])
 
     # the two halves of the survey (split along its axis) must tell the same story
     cum = both.sum(axis=1).cumsum()
@@ -1946,9 +2101,15 @@ def estimate_transducer_offset(products):
     halves = [register(0, mid, 0.15 * min_px), register(mid, height, 0.15 * min_px)]
     if any(h is None for h in halves):
         return fail("offset could not be confirmed on both halves of the survey")
-    half_fwd = [round(0.5 * h[0] * px, 2) for h in halves]
-    half_stb = [round(0.5 * h[1] * px, 2) for h in halves]
-    info.update({"half_forward_m": half_fwd, "half_starboard_m": half_stb})
+    half_fwd = [round(0.5 * h["row_shift"] * px, 2) for h in halves]
+    half_stb = [round(0.5 * h["col_shift"] * px, 2) for h in halves]
+    info.update({"half_forward_m": half_fwd, "half_starboard_m": half_stb,
+                 "half_correlations": [round(h["correlation"], 3) for h in halves],
+                 "half_competing_correlations": [h["competing_correlation"] for h in halves],
+                 "half_distant_correlations": [h["distant_correlation"] for h in halves]})
+    for i, half in enumerate(halves, 1):
+        if half["rejection"]:
+            return fail(f"{half['rejection']} in survey half {i}")
     if max(abs(h - forward) for h in half_fwd) > OFFSET_HALF_TOLERANCE_M:
         return fail(f"halves of the survey disagree ({half_fwd[0]:+.1f} / {half_fwd[1]:+.1f} m)")
     info["status"] = "ok"
@@ -1963,35 +2124,52 @@ def estimate_transducer_offset(products):
 # =============================================================================
 
 MIN_WEIGHT = 1e-18
+SUPPORT_TOLERANCE = 0.01
+SUPPORT_LABELS = {1: "Observed", 2: "Reconstructed", 3: "Mixed"}
+SUPPORT_COLORS = {0: (0, 0, 0, 0), 1: (28, 128, 116, 255),
+                  2: (218, 152, 50, 255), 3: (134, 96, 164, 255)}
 
 
-def mosaic_block_db(accs, row0, col0, h, w, halo=0):
-    """Backscatter (dB, NaN = no data) of a grid window from one or more accumulators."""
+def mosaic_block_db(accs, row0, col0, h, w, halo=0, with_support=False):
+    """Backscatter (dB, NaN = no data), optionally paired with its observation classes."""
     sig = float(MOSAIC_SMOOTH_SIGMA_PX)
     pad = max(int(halo), int(math.ceil(3 * sig)) if sig > 0 else 0)
-    num = np.zeros((h + 2 * pad, w + 2 * pad), dtype=np.float32)
-    den = np.zeros_like(num)
+    sums = np.zeros((3 if with_support else 2, h + 2 * pad, w + 2 * pad), dtype=np.float32)
     any_data = False
     for acc in accs:
         if acc is None:
             continue
-        a, d, has = acc.read(row0 - pad, col0 - pad, h + 2 * pad, w + 2 * pad)
+        *bands, has = acc.read(row0 - pad, col0 - pad, h + 2 * pad, w + 2 * pad, with_support)
         if has:
-            num += a
-            den += d
+            for result, band in zip(sums, bands):
+                result += band
             any_data = True
     if not any_data:
         return None
+    num, den = sums[:2]
     covered = den > MIN_WEIGHT
+    if with_support:
+        repair_share = sums[2] / np.maximum(den, MIN_WEIGHT)
     if sig > 0:
         num = gaussian_filter(num, sig, mode="constant")
         den = gaussian_filter(den, sig, mode="constant")
+        if with_support:
+            smoothed = gaussian_filter(sums[2], sig, mode="constant") / np.maximum(den, MIN_WEIGHT)
+            np.maximum(repair_share, smoothed, out=repair_share)
     out = np.full(num.shape, np.nan, dtype=np.float32)
-    good = covered & (den > MIN_WEIGHT) & (num > 0)
+    good = covered & (den > MIN_WEIGHT) & (num > 0) & np.isfinite(num) & np.isfinite(den)
     out[good] = 10.0 * np.log10(num[good] / den[good])
     extra = pad - int(halo)
     if extra > 0:
         out = out[extra:-extra, extra:-extra]
+    if with_support:
+        classes = np.zeros(good.shape, dtype=np.uint8)
+        classes[good] = 3
+        classes[good & (repair_share <= SUPPORT_TOLERANCE)] = 1
+        classes[good & (repair_share >= 1.0 - SUPPORT_TOLERANCE)] = 2
+        if extra > 0:
+            classes = classes[extra:-extra, extra:-extra]
+        return out, classes
     return out
 
 
@@ -2024,7 +2202,7 @@ def mosaic_percentiles(grid, accs, percents):
             hist += np.histogram(np.clip(v, -59.99, 59.99), bins=edges)[0]
     total = int(hist.sum())
     if total == 0:
-        return None, 0
+        raise ValueError("no sidescan pixels with usable intensity; no raster can be produced")
     cdf = np.cumsum(hist) / total
     centres = 0.5 * (edges[:-1] + edges[1:])
     return {p: float(centres[min(np.searchsorted(cdf, p / 100.0), centres.size - 1)]) for p in percents}, total
@@ -2037,8 +2215,6 @@ def stretch_limits(pct):
     while the median stays inside the STRETCH_MEDIAN_GREY band; within that freedom the
     median is put as near the darker end of the band as possible.
     """
-    if pct is None:
-        return -10.0, 10.0
     g_lo, g_hi = sorted(min(max(float(g), 0.05), 0.95) for g in np.atleast_1d(STRETCH_MEDIAN_GREY)[[0, -1]])
     p_lo, med, p_hi = pct[STRETCH_LOW_PCT], pct[50.0], pct[STRETCH_HIGH_PCT]
     span = max(p_hi - p_lo, float(STRETCH_MIN_RANGE_DB), (med - p_lo) / g_hi, (p_hi - med) / (1.0 - g_lo), 1.0)
@@ -2062,7 +2238,7 @@ def _open_geotiff(path, grid):
         BIGTIFF="IF_SAFER")
 
 
-def _add_overviews(path, grid):
+def _add_overviews(path, grid, resampling=Resampling.average):
     levels = []
     f = 2
     while max(grid.width, grid.height) / f >= 256 and f <= 256:
@@ -2072,24 +2248,66 @@ def _add_overviews(path, grid):
         return
     with rasterio.Env(COMPRESS_OVERVIEW="LZW", PREDICTOR_OVERVIEW="2"):
         with rasterio.open(path, "r+") as dst:
-            dst.build_overviews(levels, Resampling.average)
-            dst.update_tags(ns="rio_overview", resampling="average")
+            dst.build_overviews(levels, resampling)
+            dst.update_tags(ns="rio_overview", resampling=resampling.name)
 
 
-def write_intensity(path, grid, accs, lo, hi, description, build_overviews=BUILD_OVERVIEWS):
+def write_intensity(path, grid, accs, lo, hi, description, build_overviews=BUILD_OVERVIEWS, support_path=None):
     blocks = occupied_blocks(grid, accs)
-    with _open_geotiff(path, grid) as dst:
+    counts = np.zeros(4, dtype=np.int64)
+    dst = support = None
+    with ExitStack() as files:
         for r, c, h, w in _progress(blocks, f"  Writing {os.path.basename(path)}"):
-            db = mosaic_block_db(accs, r, c, h, w)
-            if db is None:
+            block = mosaic_block_db(accs, r, c, h, w, with_support=support_path is not None)
+            if block is None:
                 continue
-            dst.write(to_uint8(db, lo, hi), 1, window=Window(c, r, w, h))
+            db = block[0] if support_path is not None else block
+            if dst is None:
+                if not np.isfinite(db).any():
+                    continue
+                dst = files.enter_context(_open_geotiff(path, grid))
+                if support_path is not None:
+                    support = files.enter_context(_open_geotiff(support_path, grid))
+            window = Window(c, r, w, h)
+            if support is not None:
+                classes = block[1]
+                support.write(classes, 1, window=window)
+                counts += np.bincount(classes.ravel(), minlength=4)
+            dst.write(to_uint8(db, lo, hi), 1, window=window)
+        if dst is None:
+            if support_path is not None:
+                raise ValueError("no sidescan pixels with usable intensity")
+            print(f"  No usable intensity for {path}; side raster skipped")
+            return False
+        if support is not None:
+            support.write_colormap(1, SUPPORT_COLORS)
+            support.set_band_description(1, "Observation support of merged intensity")
+            support.update_tags(CLASS_LABELS=json.dumps(SUPPORT_LABELS), NODATA_CLASS="0",
+                                OBSERVED_MAX_RECONSTRUCTION_SHARE=str(SUPPORT_TOLERANCE),
+                                RECONSTRUCTED_MIN_RECONSTRUCTION_SHARE=str(1 - SUPPORT_TOLERANCE),
+                                METHOD="Mosaic-weighted local repair share, including nadir extension and "
+                                       "applied echo replacement. Smoothing carries repairs into neighbors "
+                                       "and preserves local reconstruction. Gridding interpolates support "
+                                       "between pings; the inferred share increases toward a missing endpoint.")
         dst.update_tags(
             SOURCE=description, STRETCH_LO_DB=f"{lo:.2f}", STRETCH_HI_DB=f"{hi:.2f}",
-            UNITS="relative backscatter, linear in dB (1..255), 0 = nodata")
+            UNITS="relative backscatter, linear in dB (1..255), 0 = nodata",
+            RADIOMETRIC_REFERENCE="Survey-specific normalization")
     if build_overviews:
         _add_overviews(path, grid)
+        if support_path:
+            _add_overviews(support_path, grid, Resampling.nearest)
     print(f"  Wrote {path}")
+    if support_path:
+        print(f"  Wrote {support_path}")
+        coverage = {"rendered_pixels": int(counts[1:].sum()),
+                    "observed_pixels": int(counts[1]), "reconstructed_pixels": int(counts[2]),
+                    "mixed_pixels": int(counts[3])}
+        for key, value in list(coverage.items()):
+            coverage[key.replace("_pixels", "_ha")] = value * grid.res ** 2 / 10000.0
+        coverage["reconstruction_share_tolerance"] = SUPPORT_TOLERANCE
+        return coverage
+    return True
 
 
 def texture_block(accs, r, c, h, w, radius):
@@ -2358,6 +2576,14 @@ def _process(mm, report, t_all, settings, plan, on_stage):
         "recorded_utc": recorded.strftime("%Y-%m-%d %H:%M:%S") if recorded else None,
         "epsg": epsg, "frequency_khz": freq_khz, "water_temp_c": round(water_temp, 2),
         "absorption_db_per_m": round(alpha, 5), "counts_per_db": round(COUNTS_PER_DB, 3),
+        "radiometric_reference": "Survey-specific normalization. Fixed stretch controls display only.",
+        "repair_settings": {"nadir_fill": NADIR_FILL, "nadir_margin_m": NADIR_MARGIN_M,
+                            "nadir_smooth_m": NADIR_SMOOTH_M, "fill_dropouts": FILL_DROPOUTS,
+                            "dropout_db": DROPOUT_DB, "fill_transient_shadows": FILL_TRANSIENT_SHADOWS,
+                            "transient_db": TRANSIENT_DB, "transient_max_s": TRANSIENT_MAX_S,
+                            "transient_min_length_m": TRANSIENT_MIN_LENGTH_M},
+        "navigation": {"position_window_s": POSITION_SMOOTH_S, "heading_window_s": HEADING_SMOOTH_S,
+                       "position_sigma_s": pos_sigma, "heading_sigma_s": head_sigma},
         "channels": channels,
         "depth_fields_zigzag": bool(depths["zigzag"]),
     })
@@ -2380,23 +2606,24 @@ def _process(mm, report, t_all, settings, plan, on_stage):
                                       alpha, report, settings)
     del rec
     if all(prod is None for prod in products.values()):
-        raise ValueError("no usable pings (check MIN_SPEED_MS and the file's navigation)")
+        raise ValueError("no side has enough usable pings after navigation, speed, range and altitude checks")
 
     # ---- where was the transducer? ------------------------------------------------------------
     print("\n--- Mosaicking ---")
     stage("Mosaicking")
     forward, starboard = settings.offset_forward_m, settings.offset_starboard_m
     offset_info = {"source": "configured"}
+    forward_source = starboard_source = "configured"
     if forward is None or starboard is None:
         t_off = time.time()
         m_fwd, m_stb, offset_info = estimate_transducer_offset(products)
         offset_info["seconds"] = round(time.time() - t_off, 1)
         if m_fwd is None:
             offset_info["source"] = "not measurable"
-            print(f"  Transducer offset: not measurable ({offset_info.get('status')}).")
+            print(f"  Reciprocal-line registration could not establish an offset ({offset_info.get('status')}).")
         else:
             offset_info["source"] = "measured"
-            print(f"  Transducer offset measured from lines run in opposite directions "
+            print(f"  Effective survey offset from lines run in opposite directions "
                   f"(correlation {offset_info['correlation']:.2f}):\n"
                   f"    {m_fwd:+.2f} m forward (survey halves "
                   f"{' / '.join(f'{h:+.2f}' for h in offset_info['half_forward_m'])}), "
@@ -2405,21 +2632,15 @@ def _process(mm, report, t_all, settings, plan, on_stage):
                      if m_stb is not None else "sideways offset not measurable"))
         if forward is None:
             forward = m_fwd if m_fwd is not None else 0.0
+            forward_source = "registered" if m_fwd is not None else "zero fallback"
         if starboard is None:
             starboard = m_stb if m_stb is not None else 0.0
+            starboard_source = "registered" if m_stb is not None else "zero fallback"
     forward, starboard = float(forward), float(starboard)
-    if offset_info["source"] == "not measurable":
-        print(f"    Using {forward:+.2f} m forward / {starboard:+.2f} m starboard. If you know where the "
-              f"transducer sits relative\n    to the GPS antenna, set TRANSDUCER_OFFSET_FORWARD_M / "
-              f"TRANSDUCER_OFFSET_STARBOARD_M.")
-    else:
-        print(f"  Transducer taken to be {abs(forward):.2f} m "
-              f"{'behind' if forward < 0 else 'ahead of'} and {abs(starboard):.2f} m to "
-              f"{'port' if starboard < 0 else 'starboard'} of the recorded GPS position"
-              + ("" if offset_info["source"] == "configured"
-                 else f"\n    (to keep this for your boat: TRANSDUCER_OFFSET_FORWARD_M = {forward:.1f}, "
-                      f"TRANSDUCER_OFFSET_STARBOARD_M = {starboard:.1f})"))
-    offset_info.update({"forward_m": round(forward, 3), "starboard_m": round(starboard, 3)})
+    print(f"  Applying {forward:+.2f} m forward ({forward_source}) and "
+          f"{starboard:+.2f} m starboard ({starboard_source}).")
+    offset_info.update({"forward_m": round(forward, 3), "starboard_m": round(starboard, 3),
+                        "forward_source": forward_source, "starboard_source": starboard_source})
     report["transducer_offset"] = offset_info
 
     grid = make_grid(products, forward, starboard, settings.resolution_m, crs)
@@ -2431,39 +2652,41 @@ def _process(mm, report, t_all, settings, plan, on_stage):
         accs[name] = None if prod is None else splat_side(prod, grid, forward, starboard)
         products[name] = None                        # release the waterfall of this side
         del prod
-    live = [a for a in accs.values() if a is not None]
+    live = [a for a in accs.values() if a is not None and a.tiles]
     if not live:
         raise ValueError("no sidescan data could be gridded")
 
     # ---- outputs ---------------------------------------------------------------------------------
     stage("Writing GeoTIFFs")
     print("\n--- Writing GeoTIFFs ---")
+    probe = (0.5, 1.0, 2.0, 5.0, 25.0, 50.0, 75.0, 95.0, 98.0, 99.0, 99.5)
+    pct, _ = mosaic_percentiles(grid, live, sorted(set(probe + (STRETCH_LOW_PCT, STRETCH_HIGH_PCT))))
+    report["mosaic_db_percentiles"] = {f"{k:g}": round(v, 2) for k, v in pct.items()}
     if FIXED_STRETCH_LO is not None and FIXED_STRETCH_HI is not None:
         lo, hi = float(FIXED_STRETCH_LO), float(FIXED_STRETCH_HI)
         print(f"  Stretch: fixed {lo:.1f} .. {hi:.1f} dB")
     else:
-        probe = (0.5, 1.0, 2.0, 5.0, 25.0, 50.0, 75.0, 95.0, 98.0, 99.0, 99.5)
-        pct, npx = mosaic_percentiles(grid, live, sorted(set(probe + (STRETCH_LOW_PCT, STRETCH_HIGH_PCT))))
         lo, hi = stretch_limits(pct)
-        if pct is not None:
-            print("  Mosaic dB percentiles: " + ", ".join(f"{k:g}%={v:+.1f}" for k, v in pct.items()))
-            report["mosaic_db_percentiles"] = {f"{k:g}": round(v, 2) for k, v in pct.items()}
-        grey = (pct[50.0] - lo) / (hi - lo) if pct is not None else float("nan")
-        print(f"  Stretch: {lo:.1f} .. {hi:.1f} dB, median at {grey:.0%} grey "
-              f"({npx * grid.res ** 2 / 1e4:.2f} ha covered)")
-        report["covered_ha"] = round(npx * grid.res ** 2 / 1e4, 3)
+        print("  Mosaic dB percentiles: " + ", ".join(f"{k:g}%={v:+.1f}" for k, v in pct.items()))
+        grey = (pct[50.0] - lo) / (hi - lo)
+        print(f"  Stretch: {lo:.1f} .. {hi:.1f} dB, median at {grey:.0%} grey")
     report["stretch_lo_db"] = round(lo, 2)
     report["stretch_hi_db"] = round(hi, 2)
-    outputs = {"intensity": str(plan.intensity_path)}
-    write_intensity(plan.intensity_path, grid, live, lo, hi, "merged port + starboard sidescan mosaic",
-                    settings.build_overviews)
+    outputs = {"intensity": str(plan.intensity_path), "observation_support": str(plan.observation_support_path)}
+    coverage = write_intensity(plan.intensity_path, grid, live, lo, hi, "merged port + starboard sidescan mosaic",
+                               settings.build_overviews, support_path=plan.observation_support_path)
+    report["coverage"] = coverage
+    report["covered_ha"] = round(coverage["rendered_ha"], 3)
+    print(f"  Rendered {coverage['rendered_ha']:.3f} ha "
+          f"({coverage['observed_ha']:.3f} ha observed, {coverage['mixed_ha']:.3f} ha mixed, "
+          f"{coverage['reconstructed_ha']:.3f} ha reconstructed)")
     if settings.write_side_rasters:
         for name, fname in SIDE_RASTERS.items():
-            if accs.get(name) is not None:
+            if accs.get(name) is not None and accs[name].tiles:
                 path = plan.processed_dir / fname
-                write_intensity(path, grid, [accs[name]], lo, hi, f"{name.lower()} sidescan",
-                                settings.build_overviews)
-                outputs[fname] = str(path)
+                if write_intensity(path, grid, [accs[name]], lo, hi, f"{name.lower()} sidescan",
+                                   settings.build_overviews):
+                    outputs[fname] = str(path)
     if settings.write_texture:
         tex = write_texture(plan.texture_path, grid, live, settings.build_overviews)
         if tex:

@@ -71,6 +71,7 @@ class MosaicMap(tk.Toplevel):
                                 cursor="hand2")
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.notice = ttk.Label(self.canvas, padding=(8, 4), wraplength=370)
+        self.legend = ttk.Frame(self.canvas, padding=(5, 2))
         self.canvas.bind("<Configure>", self._resize)
         self.canvas.bind("<Motion>", lambda e: self._coordinates(e.x, e.y))
         self.canvas.bind("<Leave>", lambda _: self._coordinates())
@@ -117,6 +118,15 @@ class MosaicMap(tk.Toplevel):
 
     def _set_raster(self, path, info):
         self.path, self.info = Path(path), info
+        for widget in self.legend.winfo_children():
+            widget.destroy()
+        if info.legend:
+            for label, color in info.legend:
+                tk.Frame(self.legend, background=color, width=11, height=11).pack(side="left", padx=(4, 3))
+                ttk.Label(self.legend, text=label).pack(side="left", padx=(0, 4))
+            self.legend.place(x=6, rely=1, y=-6, anchor="sw")
+        else:
+            self.legend.place_forget()
         self.to_wgs84 = Transformer.from_crs(info.display_crs, "EPSG:4326", always_xy=True)
         self.street_button.state(["!disabled"] if info.street_compatible else ["disabled"])
         if not info.street_compatible:

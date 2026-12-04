@@ -444,8 +444,10 @@ class MosaicApp:
         summary = [f"{report['resolution_m'] * 100:g} cm/pixel",
                    f"{report['grid_width']:,} × {report['grid_height']:,} px"]
         offset = report.get("transducer_offset", {})
-        if "forward_m" in offset and "starboard_m" in offset:
-            summary.append(f"{offset['forward_m']:+g} m forward / {offset['starboard_m']:+g} m starboard")
+        if offset.get("forward_source") == offset.get("starboard_source") == "zero fallback":
+            summary.append("Auto alignment unavailable")
+        elif "forward_m" in offset and "starboard_m" in offset:
+            summary.append(f"Applied {offset['forward_m']:+g} m forward / {offset['starboard_m']:+g} m starboard")
         self.caption.configure(text="   ·   ".join(summary))
         self._schedule_thumbnail()
 

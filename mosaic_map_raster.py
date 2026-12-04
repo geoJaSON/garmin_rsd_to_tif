@@ -2,12 +2,13 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+import json
 import math
 from operator import index
 
 import numpy as np
 import rasterio
-from rasterio.enums import Resampling
+from rasterio.enums import ColorInterp, Resampling
 from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds
 from rasterio.vrt import WarpedVRT
@@ -27,6 +28,7 @@ class RasterInfo:
     width: int                                 # source dimensions
     height: int
     street_compatible: bool = True
+    legend: tuple[tuple[str, str], ...] = ()   # (class label, RGB hex) entries
 
     @property
     def display_crs(self):
@@ -71,7 +73,20 @@ def _raster_info(src):
         pixel_size = src.res
     if not all(math.isfinite(value) and value > 0 for value in pixel_size):
         raise ValueError("The raster has an invalid pixel size.")
-    return RasterInfo(tuple(bounds), pixel_size, src.crs.to_string(), src.width, src.height, street_compatible)
+    legend = ()
+    labels = src.tags().get("CLASS_LABELS")
+    if labels and src.colorinterp[0] == ColorInterp.palette:
+        palette = src.colormap(1)
+        try:
+            entries = json.loads(labels)
+        except ValueError:
+            entries = {}
+        if isinstance(entries, dict):
+            legend = tuple((entries[str(i)], "#%02x%02x%02x" % color[:3])
+                           for i, color in sorted(palette.items())
+                           if i != src.nodata and isinstance(entries.get(str(i)), str))
+    return RasterInfo(tuple(bounds), pixel_size, src.crs.to_string(), src.width, src.height,
+                      street_compatible, legend)
 
 
 def read_raster_info(path):
@@ -81,7 +96,7 @@ def read_raster_info(path):
 
 
 def read_viewport(path, bounds, size):
-    """Render a viewport in RasterInfo.display_crs to a gray + alpha PNG."""
+    """Render a georeferenced grayscale or palette layer to a transparent PNG."""
     width, height = (index(value) for value in size)
     if width <= 0 or height <= 0 or not _valid_bounds(bounds):
         raise ValueError("The map viewport must have positive dimensions and finite bounds.")
@@ -91,6 +106,7 @@ def read_viewport(path, bounds, size):
     with ExitStack() as files:
         src = files.enter_context(rasterio.open(path))
         info = _raster_info(src)
+        palette = src.colormap(1) if src.colorinterp[0] == ColorInterp.palette else None
         left, bottom, right, top = info.bounds
         if west >= right or east <= left or south >= top or north <= bottom:
             bands = np.zeros((2, height, width), dtype="uint8")
@@ -106,9 +122,16 @@ def read_viewport(path, bounds, size):
                            width=width, height=height, add_alpha=True,
                            resampling=Resampling.nearest, warp_mem_limit=32) as view:
                 bands = view.read((1, 2))
+        if palette:
+            colors = np.zeros((256, 4), dtype="uint8")
+            for index_value, rgba in palette.items():
+                colors[index_value] = rgba
+            pixels = colors[bands[0]]
+            pixels[:, :, 3] = np.minimum(pixels[:, :, 3], bands[1])
+            bands = np.moveaxis(pixels, -1, 0)
 
     with MemoryFile(ext=".png") as image:
-        with image.open(driver="PNG", width=width, height=height, count=2, dtype="uint8",
+        with image.open(driver="PNG", width=width, height=height, count=bands.shape[0], dtype="uint8",
                         transform=transform, zlevel=1) as png:
             png.write(bands)
         return image.read()

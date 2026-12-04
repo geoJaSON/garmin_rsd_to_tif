@@ -275,6 +275,11 @@ def recorded_processing_settings(report_path: Path):
     resolution = report.get("resolution_m")
     if type(resolution) in (int, float) and 0 < resolution < math.inf:
         recorded["OUTPUT_RESOLUTION"] = resolution
+    navigation = report.get("navigation")
+    if isinstance(navigation, dict):
+        heading = navigation.get("heading_window_s")
+        if type(heading) in (int, float) and 0 <= heading < math.inf:
+            recorded["HEADING_SMOOTH_S"] = heading
     settings = report.get("settings")
     if isinstance(settings, dict) and "port_channel_id" in settings:
         channel = settings["port_channel_id"]
@@ -286,8 +291,10 @@ def recorded_processing_settings(report_path: Path):
 def summarize_processing_config(tracks, defaults):
     """Keep scalar values for uniform outings and list the values of mixed settings."""
     config = defaults.copy()
-    for key in ("OUTPUT_RESOLUTION", "PORT_CHANNEL_OVERRIDE_ID"):
-        values = {track["support"].get("recorded_settings", {}).get(key, defaults.get(key))
+    for key in ("OUTPUT_RESOLUTION", "PORT_CHANNEL_OVERRIDE_ID", "HEADING_SMOOTH_S"):
+        # Older reports predate time-based heading windows. Their value is unknown.
+        fallback = None if key == "HEADING_SMOOTH_S" else defaults.get(key)
+        values = {track["support"].get("recorded_settings", {}).get(key, fallback)
                   for track in tracks}
         if len(values) == 1:
             config[key] = values.pop()

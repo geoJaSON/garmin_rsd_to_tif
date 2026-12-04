@@ -77,12 +77,16 @@ class OutputPlan:
         return self.processed_dir / "intensity.tif"
 
     @property
+    def observation_support_path(self):
+        return self.processed_dir / "observation_support.tif"
+
+    @property
     def texture_path(self):
         return self.processed_dir / "texture.tif"
 
     def expected_files(self, settings, *, port=True, starboard=True):
         """List potential products. Side products depend on the recording."""
-        paths = [self.intensity_path, self.report_path]
+        paths = [self.intensity_path, self.observation_support_path, self.report_path]
         sides = [name for name, available in (("Port", port), ("Starboard", starboard)) if available]
         if settings.write_side_rasters:
             paths.extend(self.processed_dir / SIDE_RASTERS[name] for name in sides)

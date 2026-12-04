@@ -14,7 +14,7 @@ from rasterio.errors import NotGeoreferencedWarning
 from rasterio.io import MemoryFile
 from rasterio.transform import from_origin
 
-from mosaic_map_raster import read_viewport
+from mosaic_map_raster import read_raster_info, read_viewport
 from mosaic_map_tiles import read_basemap
 
 
@@ -32,6 +32,24 @@ def coordinate_tile(request, timeout):
 
 
 class ViewportAlignmentTest(unittest.TestCase):
+    def test_categorical_colors_legend_and_nodata(self):
+        source = np.array([[0, 1], [2, 3]], dtype="uint8")
+        colors = {0: (0, 0, 0, 0), 1: (28, 128, 116, 255),
+                  2: (218, 152, 50, 255), 3: (134, 96, 164, 255)}
+        with TemporaryDirectory() as directory, warnings.catch_warnings():
+            warnings.simplefilter("ignore", NotGeoreferencedWarning)
+            path = Path(directory) / "support.tif"
+            with rasterio.open(path, "w", driver="GTiff", width=2, height=2, count=1, dtype="uint8",
+                               crs="EPSG:3857", transform=from_origin(100, 100, 1, 1), nodata=0) as tif:
+                tif.write(source, 1)
+                tif.write_colormap(1, colors)
+                tif.update_tags(CLASS_LABELS='{"1":"Observed","2":"Reconstructed","3":"Mixed"}')
+            self.assertEqual(read_raster_info(path).legend,
+                             (("Observed", "#1c8074"), ("Reconstructed", "#da9832"), ("Mixed", "#8660a4")))
+            with MemoryFile(read_viewport(path, (100, 98, 102, 100), (2, 2))) as image, image.open() as png:
+                np.testing.assert_array_equal(png.read().transpose(1, 2, 0),
+                                              [[colors[0], colors[1]], [colors[2], colors[3]]])
+
     def test_projected_mosaic_and_tiles_at_two_zoom_levels(self):
         radius = 6378137
         # The recording straddles an XYZ tile corner away from the equator.

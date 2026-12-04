@@ -91,7 +91,7 @@ class _AdvancedDialog(tk.Toplevel):
 
         ttk.Label(survey, text="Survey", style="Heading.TLabel").grid(row=0, sticky="w")
         self.field(survey, 1, "Altitude source", self.altitude,
-                   "Auto checks recorded depth against sidescan returns.",
+                   "Auto checks recorded depths against sidescan returns and looks for a bottom echo on pings with unusable depth.",
                    choices=("Auto", "Recorded", "Sidescan"), readonly=True)
         self.field(survey, 3, "Swath limit (m)", self.swath,
                    "Maximum ground range to keep on each side. Full keeps the entire swath.",
@@ -115,7 +115,7 @@ class _AdvancedDialog(tk.Toplevel):
                                    choices=tuple(self.profiles), readonly=True)
         self.selector.bind("<<ComboboxSelected>>", self.load_profile)
         self.field(boat, 3, "Forward offset (m)", self.forward,
-                   "Positive is ahead of the GPS antenna. Auto measures from overlapping survey lines.",
+                   "Positive is ahead of the GPS antenna. Auto estimates a survey alignment from reciprocal passes.",
                    choices=("Auto",))
         self.field(boat, 5, "Starboard offset (m)", self.lateral,
                    "Positive is to starboard of the GPS antenna. Enter 0 for a known zero offset.",
@@ -133,7 +133,7 @@ class _AdvancedDialog(tk.Toplevel):
         for index, (key, label, hint) in enumerate((
             ("apply_destripe", "Destripe", "Correct short ping-to-ping changes in signal level."),
             ("apply_speckle_filter", "Speckle filter",
-             "Average speckle within the sonar's own resolution. Off keeps every ping as recorded."),
+             "Average neighboring echoes along and across track. Nadir smoothing and signal repair have separate settings."),
             ("build_overviews", "Build overviews", "Build internal GeoTIFF pyramids for faster map display."),
         )):
             var = tk.BooleanVar(self, getattr(current, key))
